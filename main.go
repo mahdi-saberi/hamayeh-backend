@@ -59,6 +59,7 @@ type person struct {
 	Juz, Hizb, Page, Verses int
 }
 type response struct {
+	Announcement string `json:",omitempty"`
 	Message                          string
 	Cycle, Read, Reserved, Completed int
 	Options                          []option
@@ -150,6 +151,13 @@ func label(k string, n, a, b int) string {
 		return fmt.Sprintf("%s %d (%s، آیات %d تا %d)", labels[k], n, first, start, end)
 	}
 	return fmt.Sprintf("%s %d (%s، آیه %d تا %s، آیه %d)", labels[k], n, first, start, last, end)
+}
+func announcementLabel(kind string, num, start, end int) string {
+	b:=boundaries[kind]
+	if num>0 && num<len(b) && (start!=b[num-1] || end!=b[num]) {
+		return "بخشی از "+label(kind,num,start,end)
+	}
+	return fmt.Sprintf("%s %d",labels[kind],num)
 }
 func openDB(path string) (*sql.DB, error) {
 	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
@@ -355,6 +363,7 @@ func (s *server) action(q request) (response, error) {
 		}
 		_, e = tx.Exec("INSERT INTO claims(group_id,cycle,user_id,name,kind,number,start,end,status) VALUES(?,?,?,?,?,?,?,?,'reserved')", q.Group, c, q.User, q.Name, q.Kind, found.Number, found.Start, found.End)
 		r.Message = "✅ رزرو شد: " + found.Label + "\nپس از قرائت، از «رزروهای من» پایان را ثبت کنید."
+		r.Announcement = fmt.Sprintf("📖 %s، %s را رزرو کرد.", q.Name, announcementLabel(q.Kind,found.Number,found.Start,found.End))
 	case "mine":
 		r.Entries, e = getEntries(tx, q.Group, c, q.User)
 		r.Message = "قرائت‌های من"
@@ -376,11 +385,16 @@ func (s *server) action(q request) (response, error) {
 			r.Message = "رزرو فعال متعلق به شما یافت نشد."
 			break
 		}
+		var kind string
+		var number,start,end int
+		if err := tx.QueryRow("SELECT kind,number,start,end FROM claims WHERE id=? AND group_id=? AND cycle=? AND user_id=?",q.ID,q.Group,c,q.User).Scan(&kind,&number,&start,&end);err!=nil { return r,err }
 		if status == "cancelled" {
+			r.Announcement = fmt.Sprintf("↩️ %s، رزرو %s را آزاد کرد.", q.Name, announcementLabel(kind,number,start,end))
 			r.Message = "رزرو آزاد شد."
 			break
 		}
 		r.Message = "✅ قرائت ثبت شد. قبول باشد."
+		r.Announcement = fmt.Sprintf("✅ %s، %s را تلاوت کرد. قبول باشد.",q.Name,announcementLabel(kind,number,start,end))
 		summary, err := report(tx, q.Group, c)
 		if err != nil {
 			return r, err
