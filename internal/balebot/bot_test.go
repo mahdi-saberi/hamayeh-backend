@@ -43,6 +43,10 @@ func TestWelcomeWithPicture(t *testing.T) {
 			var photo, fallback bool
 			api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
 				switch r.URL.Path {
+				case "/api/groups":
+					w.Write([]byte(`[{"ID":"4837174442","Title":"هم‌تلاوت"}]`))
+				case "/getChatMember":
+					w.Write([]byte(`{"ok":true,"result":{"status":"member"}}`))
 				case "/api/action":
 					w.Write([]byte(`{"Cycle":1,"Read":100,"Reserved":20,"Message":"report"}`))
 				case "/sendPhoto":
@@ -69,8 +73,8 @@ func TestWelcomeWithPicture(t *testing.T) {
 			}))
 			defer api.Close()
 			b:= &Bot{base:api.URL,api:api.URL,client:api.Client()}
-			if err:=b.handle(context.Background(),Update{Message:&Message{Chat:Chat{ID:"4837174442",Type:"group"},From:User{ID:"123"},Text:"/start"}});err!=nil{t.Fatal(err)}
-			if !photo || fallback!=failPhoto || !strings.Contains(caption,"هم‌تلاوت") || strings.Contains(caption,"4837174442") || !strings.Contains(markup,"list:juz:0") {
+			if err:=b.handle(context.Background(),Update{Message:&Message{Chat:Chat{ID:"123",Type:"private"},From:User{ID:"123"},Text:"/start"}});err!=nil{t.Fatal(err)}
+			if !photo || fallback!=failPhoto || !strings.Contains(caption,"هم‌تلاوت") || strings.Contains(caption,"4837174442") || !strings.Contains(markup,"g:4837174442:list:juz:0") {
 				t.Fatalf("bad response: photo=%t fallback=%t caption=%q markup=%q",photo,fallback,caption,markup)
 			}
 		})
@@ -116,13 +120,24 @@ func TestExtendedCalendarCoverage(t *testing.T) {
 	if got:=dailyReflection(4,2);got.art!="welcome" || !strings.Contains(got.message,"پیشنهاد تلاوت امروز") {t.Fatalf("invalid fallback: %+v",got)}
 }
 
-func TestCompactGroupAnnouncement(t *testing.T) {
-	var sent struct { Text string; ReplyMarkup json.RawMessage `json:"reply_markup"` }
+
+func TestPrivateReserveAndGroupSilence(t *testing.T) {
+	var sent struct { ChatID string `json:"chat_id"`;Text string; ReplyMarkup json.RawMessage `json:"reply_markup"` }
+	actions,sends:=0,0
+	member:=true
 	api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
 		switch r.URL.Path {
 		case "/answerCallbackQuery": w.Write([]byte(`{"ok":true}`))
-		case "/api/action": w.Write([]byte(`{"Cycle":1,"Message":"long response","Announcement":"مهدی، صفحه 274 را رزرو کرد."}`))
+		case "/api/groups":w.Write([]byte(`[{"ID":"456","Title":"group"}]`))
+		case "/getChatMember":
+			if member {w.Write([]byte(`{"ok":true,"result":{"status":"member"}}`))}else{w.Write([]byte(`{"ok":true,"result":{"status":"left"}}`))}
+		case "/api/action":
+			actions++
+			var q Request
+			if err:=json.NewDecoder(r.Body).Decode(&q);err!=nil || q.Group!="456" || q.User!="12" || q.Action!="reserve" {t.Errorf("bad action: %+v %v",q,err)}
+			w.Write([]byte(`{"Cycle":1,"Message":"✅ رزرو شد: صفحه 274","Announcement":"مهدی، صفحه 274 را رزرو کرد."}`))
 		case "/sendMessage":
+			sends++
 			if err:=json.NewDecoder(r.Body).Decode(&sent);err!=nil {t.Error(err)}
 			w.Write([]byte(`{"ok":true}`))
 		default: t.Errorf("unexpected path %s",r.URL.Path); http.Error(w,"not found",404)
@@ -130,7 +145,44 @@ func TestCompactGroupAnnouncement(t *testing.T) {
 	}))
 	defer api.Close()
 	b:= &Bot{base:api.URL,api:api.URL,client:api.Client()}
-	u:=Update{ID:1,Callback:&Callback{ID:"click",From:User{ID:"12"},Message:Message{Chat:Chat{ID:"123",Type:"group"}},Data:"reserve:page:1:274:1"}}
+	u:=Update{ID:1,Callback:&Callback{ID:"click",From:User{ID:"12"},Message:Message{Chat:Chat{ID:"456",Type:"group"}},Data:"reserve:page:1:274:1"}}
 	if err:=b.handle(context.Background(),u);err!=nil {t.Fatal(err)}
-	if sent.Text!="مهدی، صفحه ۲۷۴ را رزرو کرد." || (len(sent.ReplyMarkup)>0 && string(sent.ReplyMarkup)!="null") { t.Fatalf("unexpected response: %+v",sent) }
+	if actions!=0||sends!=0{t.Fatal("old group menu created messages or mutated data")}
+	u.Callback.Message.Chat=Chat{ID:"12",Type:"private"}
+	u.Callback.Data="g:456:reserve:page:1:274:1"
+	if err:=b.handle(context.Background(),u);err!=nil{t.Fatal(err)}
+	if actions!=1||sends!=1||sent.ChatID!="12"||!strings.Contains(sent.Text,"۲۷۴")||!strings.Contains(string(sent.ReplyMarkup),"g:456:mine"){t.Fatalf("bad private result: %+v",sent)}
+	member=false
+	if err:=b.handle(context.Background(),u);err!=nil{t.Fatal(err)}
+	if actions!=1||!strings.Contains(sent.Text,"تأیید نشد"){t.Fatal("nonmember allowed")}
+}
+
+func TestDashboardSingleMessage(t *testing.T) {
+	var stored dashboardState
+	creates,edits,pins:=0,0,0
+	api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+		switch r.URL.Path{
+		case "/sendMessage":
+			creates++;w.Write([]byte(`{"ok":true,"result":{"message_id":83}}`))
+		case "/editMessageText":
+			edits++;w.Write([]byte(`{"ok":true}`))
+		case "/pinChatMessage":
+			pins++;w.Write([]byte(`{"ok":true}`))
+		case "/api/dashboard":
+			if err:=json.NewDecoder(r.Body).Decode(&stored);err!=nil{t.Error(err)}
+			w.WriteHeader(204)
+		default:t.Errorf("unexpected path %s",r.URL.Path);http.Error(w,"bad",400)
+		}
+	}))
+	defer api.Close()
+	b:=&Bot{base:api.URL,api:api.URL,client:api.Client()}
+	d:=dashboardState{Group:"456",Title:"ختم",Cycle:1}
+	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
+	if stored.MessageID!="83"||!stored.Pinned||creates!=1||pins!=1{t.Fatalf("bad initial state %+v",stored)}
+	d=stored
+	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
+	if creates!=1||edits!=0||pins!=1{t.Fatal("unchanged status recreated")}
+	d.Read=7
+	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
+	if creates!=1||edits!=1||pins!=1{t.Fatal("changed status not edited")}
 }

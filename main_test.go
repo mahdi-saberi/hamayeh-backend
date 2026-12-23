@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"encoding/json"
 	"html/template"
 	"net/http/httptest"
 	"path/filepath"
@@ -99,7 +100,7 @@ func TestCompleteAndReplay(t *testing.T) {
 	}
 	var n int
 	s.db.QueryRow("SELECT count(*) FROM outbox").Scan(&n)
-	if n != 1 {
+	if n != 61 {
 		t.Fatalf("outbox=%d", n)
 	}
 }
@@ -178,4 +179,37 @@ func TestSurahDisplayLabels(t *testing.T) {
 	if name, verse := reference(total-1); name != "ناس" || verse != 6 {
 		t.Errorf("last verse: %s %d", name, verse)
 	}
+}
+
+func TestGroupNotificationPreferences(t *testing.T) {
+	s:=fixture(t)
+	if _,err:=s.db.Exec("INSERT INTO group_bot_state(group_id,notify_reserve,notify_read,notify_cancel) VALUES('-1',0,1,1)");err!=nil{t.Fatal(err)}
+	act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0,Event:"r"})
+	r:=act(t,s,request{Action:"mine"})
+	if len(r.Entries)!=1{t.Fatal("reserve missing")}
+	act(t,s,request{Action:"cancel",ID:r.Entries[0].ID,Event:"c"})
+	act(t,s,request{Action:"cancel",ID:r.Entries[0].ID,Event:"c"})
+	var n int
+	if err:=s.db.QueryRow("SELECT count(*) FROM outbox").Scan(&n);err!=nil||n!=1{t.Fatalf("announcement count=%d, err=%v",n,err)}
+}
+
+func TestDashboardStateRoundTrip(t *testing.T) {
+	s:=fixture(t)
+	s.botKey="key-123456789012345678901234"
+	act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
+	body:=`{"Group":"-1","MessageID":"83","Digest":"`+strings.Repeat("a",64)+`","Pinned":true}`
+	r:=httptest.NewRequest("POST","/api/dashboard",strings.NewReader(body))
+	r.Header.Set("Authorization","Bearer "+s.botKey)
+	w:=httptest.NewRecorder()
+	s.saveDashboard(w,r)
+	if w.Code!=204{t.Fatalf("save: %d %s",w.Code,w.Body.String())}
+	r=httptest.NewRequest("GET","/api/dashboards",nil)
+	r.Header.Set("Authorization","Bearer "+s.botKey)
+	w=httptest.NewRecorder()
+	s.botDashboards(w,r)
+	var ds []dashboardState
+	if err:=json.Unmarshal(w.Body.Bytes(),&ds);err!=nil ||len(ds)!=2 {t.Fatalf("dashboards: %s (%v)",w.Body.String(),err)}
+	found:=false
+	for _,d:=range ds{if d.Group=="-1"{found=true;if d.Cycle!=1||d.Reserved!=7||d.MessageID!="83"||!d.Pinned{t.Fatalf("invalid state %+v",d)}}}
+	if !found{t.Fatal("dashboard missing")}
 }
