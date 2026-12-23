@@ -158,31 +158,35 @@ func TestPrivateReserveAndGroupSilence(t *testing.T) {
 }
 
 func TestDashboardSingleMessage(t *testing.T) {
-	var stored dashboardState
-	creates,edits,pins:=0,0,0
-	api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-		switch r.URL.Path{
-		case "/sendMessage":
-			creates++;w.Write([]byte(`{"ok":true,"result":{"message_id":83}}`))
-		case "/editMessageText":
-			edits++;w.Write([]byte(`{"ok":true}`))
-		case "/pinChatMessage":
-			pins++;w.Write([]byte(`{"ok":true}`))
-		case "/api/dashboard":
-			if err:=json.NewDecoder(r.Body).Decode(&stored);err!=nil{t.Error(err)}
-			w.WriteHeader(204)
-		default:t.Errorf("unexpected path %s",r.URL.Path);http.Error(w,"bad",400)
-		}
-	}))
-	defer api.Close()
-	b:=&Bot{base:api.URL,api:api.URL,client:api.Client()}
-	d:=dashboardState{Group:"456",Title:"ختم",Cycle:1}
-	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
-	if stored.MessageID!="83"||!stored.Pinned||creates!=1||pins!=1{t.Fatalf("bad initial state %+v",stored)}
-	d=stored
-	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
-	if creates!=1||edits!=0||pins!=1{t.Fatal("unchanged status recreated")}
-	d.Read=7
-	if err:=b.syncDashboard(context.Background(),d);err!=nil{t.Fatal(err)}
-	if creates!=1||edits!=1||pins!=1{t.Fatal("changed status not edited")}
+ var stored dashboardState
+ creates,edits,pins,deletes:=0,0,0,0
+ api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+  switch r.URL.Path {
+  case "/sendPhoto":
+   creates++;if err:=r.ParseMultipartForm(2<<20);err!=nil{t.Error(err)}
+   if creates==1{w.Write([]byte(`{"ok":true,"result":{"message_id":83}}`))}else{w.Write([]byte(`{"ok":true,"result":{"message_id":84}}`))}
+  case "/editMessageCaption": edits++;w.Write([]byte(`{"ok":true}`))
+  case "/pinChatMessage": pins++;w.Write([]byte(`{"ok":true}`))
+  case "/deleteMessage": deletes++;w.Write([]byte(`{"ok":true}`))
+  case "/api/dashboard":
+   if err:=json.NewDecoder(r.Body).Decode(&stored);err!=nil{t.Error(err)}
+   w.WriteHeader(204)
+  default:t.Errorf("unexpected path %s",r.URL.Path);http.Error(w,"bad",400)
+  }
+ }))
+ defer api.Close()
+ b:=&Bot{base:api.URL,api:api.URL,client:api.Client()}
+ d:=dashboardState{Group:"456",Title:"ختم",Cycle:1,MessageID:"82",Pinned:true}
+ now:=time.Date(2026,12,23,9,0,0,0,time.FixedZone("Tehran",12600))
+ if err:=b.syncDashboardAt(context.Background(),d,now);err!=nil{t.Fatal(err)}
+ if stored.MessageID!="83"||!stored.Pinned||stored.ArtKey!="welcome_morning"||stored.OldMessageID!=""||creates!=1||pins!=1||deletes!=1{t.Fatalf("bad migration %+v",stored)}
+ d=stored
+ if err:=b.syncDashboardAt(context.Background(),d,now);err!=nil{t.Fatal(err)}
+ if creates!=1||edits!=0||pins!=1{t.Fatal("unchanged status recreated")}
+ d.Read=7
+ if err:=b.syncDashboardAt(context.Background(),d,now);err!=nil{t.Fatal(err)}
+ if creates!=1||edits!=1||pins!=1{t.Fatal("changed status not edited")}
+ d=stored
+ if err:=b.syncDashboardAt(context.Background(),d,now.Add(5*time.Hour));err!=nil{t.Fatal(err)}
+ if creates!=2||pins!=2||deletes!=2||stored.MessageID!="84"||stored.ArtKey!="welcome"||stored.OldMessageID!=""{t.Fatalf("bad rotation %+v",stored)}
 }

@@ -1,62 +1,84 @@
 package balebot
 
 import (
-	"context"
-	"crypto/sha256"
-	"fmt"
-	"log"
-	"strconv"
-	"time"
+ "context"
+ "crypto/sha256"
+ "fmt"
+ "log"
+ "strconv"
+ "strings"
+ "time"
+ "unicode/utf8"
 )
-
 type dashboardState struct {
-	Group,Title,MessageID,Digest string
-	Pinned,Daily bool
-	Cycle,Read,Reserved,Completed int
+ Group,Title,MessageID,Digest,ArtKey,OldMessageID string
+ Pinned,Daily bool
+ Cycle,Read,Reserved,Completed int
 }
-
 func dashboardText(d dashboardState,now time.Time) string {
-	text:="📖 هم‌تلاوت | "+d.Title+"\n\n"+progress(Response{Cycle:d.Cycle,Read:d.Read,Reserved:d.Reserved,Completed:d.Completed})
-	if d.Daily {text+="\n\n"+themeFor(now).message}
-	return text+"\n\nبرای مشارکت و گزارش شخصی، در گفت‌وگوی خصوصی بازو /start را بزنید.\nhttps://ble.ir/"+env("BALE_BOT_USERNAME","hamtalavat_bot")
+ const total=6236
+ title:=strings.TrimSpace(d.Title)
+ if utf8.RuneCountInString(title)>70 {title=string([]rune(title)[:70])}
+ heading:="📖 هم‌تلاوت"
+ if title!="" && title!="هم‌تلاوت" && title!="هم تلاوت" && title!="همتلاوت"{heading+=" | "+title}
+ read:=min(total,max(0,d.Read));reserved:=min(total-read,max(0,d.Reserved))
+ text:=heading+"\n"+fa(fmt.Sprintf("ختم شماره %d • %.1f درصد پیشرفت\n\n✅ خوانده‌شده: %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه | ختم کامل: %d",d.Cycle,float64(read)*100/total,read,reserved,total-read-reserved,d.Completed))
+ if d.Daily {text+="\n\n"+themeFor(now).message}
+ return text+"\n\nبرای تلاوت، وارد بازو شوید:\nhttps://ble.ir/"+env("BALE_BOT_USERNAME","hamtalavat_bot")
 }
-
-// Only this background worker edits dashboard messages; no group menu is sent.
-// Save the message ID before attempting pin so a permissions failure cannot cause duplicates.
+// Three local-time slots: 06:00, 14:00, 22:00. Until dawn, retain the previous evening's art.
+// Occasion text may update at midnight independently.
+func dashboardArt(d dashboardState,now time.Time) string {
+ t:=now.In(time.FixedZone("Tehran",12600))
+ slot:=""
+ switch{case t.Hour()<6:t=t.AddDate(0,0,-1);slot="_evening";case t.Hour()<14:slot="_morning";case t.Hour()<22:slot="";default:slot="_evening"}
+ base:="welcome";if d.Daily{base=themeFor(t).art}
+ return base+slot
+}
 func (b *Bot) syncDashboards(ctx context.Context) {
-	var states []dashboardState
-	if err:=b.backend(ctx,"GET","/api/dashboards",nil,&states);err!=nil{log.Print(err);return}
-	for _,d:=range states {
-		work,cancel:=context.WithTimeout(ctx,25*time.Second)
-		if err:=b.syncDashboard(work,d);err!=nil{log.Printf("dashboard: %v",err)}
-		cancel()
-	}
+ var states []dashboardState
+ if err:=b.backend(ctx,"GET","/api/dashboards",nil,&states);err!=nil{log.Print(err);return}
+ for _,d:=range states {
+  work,cancel:=context.WithTimeout(ctx,60*time.Second)
+  if err:=b.syncDashboard(work,d);err!=nil{log.Printf("dashboard: %v",err)}
+  cancel()
+ }
 }
 func (b *Bot) syncDashboard(ctx context.Context,d dashboardState) error {
-	text:=dashboardText(d,time.Now())
-	digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text)))
-	if d.MessageID=="" {
-		var result struct{MessageID ID `json:"message_id"`}
-		if err:=b.call(ctx,"sendMessage",map[string]any{"chat_id":d.Group,"text":text,"disable_notification":true},&result);err!=nil{return err}
-		if result.MessageID=="" {return fmt.Errorf("dashboard message ID missing")}
-		d.MessageID=string(result.MessageID)
-		d.Digest=digest
-		if err:=b.backend(ctx,"POST","/api/dashboard",d,nil);err!=nil{return err}
-	} else if d.Digest!=digest {
-		if err:=b.call(ctx,"editMessageText",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"text":text},nil);err!=nil {
-			// Don't create another message on a transient error or missing permissions.
-			// Admin can reset the saved ID after verifying the old message was deleted.
-			return err
-		}
-		d.Digest=digest
-		if err:=b.backend(ctx,"POST","/api/dashboard",d,nil);err!=nil{return err}
-	}
-	if !d.Pinned {
-		if err:=b.call(ctx,"pinChatMessage",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"disable_notification":true},nil);err!=nil{return err}
-		d.Pinned=true
-		return b.backend(ctx,"POST","/api/dashboard",d,nil)
-	}
-	return nil
+ return b.syncDashboardAt(ctx,d,time.Now())
 }
-
+func (b *Bot) syncDashboardAt(ctx context.Context,d dashboardState,now time.Time) error {
+ text,art:=dashboardText(d,now),dashboardArt(d,now)
+ digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text)))
+ save:=func()error{return b.backend(ctx,"POST","/api/dashboard",d,nil)}
+ // Finish a previously started replacement before sending any new photo.
+ finish:=func()error{
+  if !d.Pinned {
+   if err:=b.call(ctx,"pinChatMessage",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"disable_notification":true},nil);err!=nil{return err}
+   d.Pinned=true;if err:=save();err!=nil{return err}
+  }
+  if d.OldMessageID!=""{
+   if err:=b.call(ctx,"deleteMessage",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.OldMessageID)},nil);err!=nil{return err}
+   d.OldMessageID="";if err:=save();err!=nil{return err}
+  }
+  return nil
+ }
+ if d.MessageID!="" && (!d.Pinned||d.OldMessageID!="") {
+  if err:=finish();err!=nil{return err}
+ }
+ if d.MessageID==""||d.ArtKey!=art {
+  // Bale's media-edit support is not reliable for text-to-photo migration.
+  // Create quietly, persist the two IDs, pin new, then delete only our old message.
+  id,err:=b.sendEmbeddedPhoto(ctx,d.Group,text,art,nil,true);if err!=nil{return err}
+  if id==""{return fmt.Errorf("dashboard photo ID missing")}
+  d.OldMessageID=d.MessageID;d.MessageID=id;d.ArtKey=art;d.Digest=digest;d.Pinned=false
+  if err:=save();err!=nil{return err}
+  return finish()
+ }
+ if d.Digest!=digest {
+  if err:=b.call(ctx,"editMessageCaption",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"caption":text},nil);err!=nil{return err}
+  d.Digest=digest;return save()
+ }
+ return nil
+}
 func messageNumber(id string) int64 {n,_:=strconv.ParseInt(id,10,64);return n}

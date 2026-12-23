@@ -19,35 +19,40 @@ import (
 var artFS embed.FS
 
 func (b *Bot) sendPhoto(ctx context.Context, chat, caption, art string, buttons [][]Button) error {
+ _,err:=b.sendEmbeddedPhoto(ctx,chat,caption,art,buttons,false)
+ return err
+}
+func (b *Bot) sendEmbeddedPhoto(ctx context.Context, chat, caption, art string, buttons [][]Button,quiet bool) (string,error) {
 	image, err := artFS.ReadFile("art/"+art+".jpg")
-	if err != nil { return errors.New("bot picture unavailable") }
+	if err != nil { return "",errors.New("bot picture unavailable") }
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
-	if err = w.WriteField("chat_id", chat); err != nil { return err }
-	if err = w.WriteField("caption", caption); err != nil { return err }
+	if err = w.WriteField("chat_id", chat); err != nil { return "",err }
+	if err = w.WriteField("caption", caption); err != nil { return "",err }
+	if quiet {if err=w.WriteField("disable_notification","true");err!=nil{return "",err}}
 	if len(buttons) > 0 {
 		markup,err := json.Marshal(map[string]any{"inline_keyboard":buttons})
-		if err != nil { return err }
-		if err = w.WriteField("reply_markup",string(markup)); err != nil { return err }
+		if err != nil { return "",err }
+		if err = w.WriteField("reply_markup",string(markup)); err != nil { return "",err }
 	}
 	p,err := w.CreateFormFile("photo",art+".jpg")
-	if err != nil { return err }
-	if _,err = p.Write(image); err != nil { return err }
-	if err = w.Close(); err != nil { return err }
+	if err != nil { return "",err }
+	if _,err = p.Write(image); err != nil { return "",err }
+	if err = w.Close(); err != nil { return "",err }
 	ctx,cancel := context.WithTimeout(ctx,20*time.Second)
 	defer cancel()
 	r,err := http.NewRequestWithContext(ctx,"POST",b.base+"/sendPhoto",&buf)
-	if err != nil { return errors.New("invalid Bale photo request") }
+	if err != nil { return "",errors.New("invalid Bale photo request") }
 	r.Header.Set("Content-Type",w.FormDataContentType())
 	res,err := b.client.Do(r)
-	if err != nil { return errors.New("Bale photo connection failed") }
+	if err != nil { return "",errors.New("Bale photo connection failed") }
 	defer res.Body.Close()
-	if res.StatusCode != 200 { return fmt.Errorf("Bale sendPhoto HTTP %d",res.StatusCode) }
-	var result struct{ OK bool }
+	if res.StatusCode != 200 { return "",fmt.Errorf("Bale sendPhoto HTTP %d",res.StatusCode) }
+	var result struct{ OK bool; Result struct{MessageID ID `json:"message_id"`} }
 	if err = json.NewDecoder(io.LimitReader(res.Body,4<<20)).Decode(&result); err != nil || !result.OK {
-		return errors.New("Bale sendPhoto rejected request")
+		return "",errors.New("Bale sendPhoto rejected request")
 	}
-	return nil
+	return string(result.Result.MessageID),nil
 }
 
 // Always keep the text and interactive menu available if media fails.

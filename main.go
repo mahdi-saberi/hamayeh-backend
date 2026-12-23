@@ -65,6 +65,8 @@ type response struct {
 	Options                          []option
 	Entries                          []entry
 	People                           []person
+	ReaderID int `json:",omitempty"`
+	ReaderPages []readerPage `json:",omitempty"`
 }
 type group struct {
 	ID, Title string
@@ -95,6 +97,7 @@ CREATE TABLE IF NOT EXISTS group_bot_state(
  digest TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
  notify_reserve INTEGER NOT NULL DEFAULT 1, notify_read INTEGER NOT NULL DEFAULT 1, notify_cancel INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS group_dashboard_media(group_id TEXT PRIMARY KEY REFERENCES groups(id),art_key TEXT NOT NULL DEFAULT '',old_message_id TEXT NOT NULL DEFAULT '');
 CREATE TRIGGER IF NOT EXISTS no_overlap BEFORE INSERT ON claims WHEN NEW.status IN ('reserved','read') AND EXISTS(SELECT 1 FROM claims WHERE group_id=NEW.group_id AND cycle=NEW.cycle AND status IN ('reserved','read') AND start<NEW.end AND end>NEW.start) BEGIN SELECT RAISE(ABORT,'overlap'); END;
 `
 
@@ -373,9 +376,22 @@ func (s *server) action(q request) (response, error) {
 			r.Message = "این محدوده دیگر آزاد نیست؛ دوباره انتخاب کنید."
 			break
 		}
-		_, e = tx.Exec("INSERT INTO claims(group_id,cycle,user_id,name,kind,number,start,end,status) VALUES(?,?,?,?,?,?,?,?,'reserved')", q.Group, c, q.User, q.Name, q.Kind, found.Number, found.Start, found.End)
+		inserted,err:=tx.Exec("INSERT INTO claims(group_id,cycle,user_id,name,kind,number,start,end,status) VALUES(?,?,?,?,?,?,?,?,'reserved')",q.Group,c,q.User,q.Name,q.Kind,found.Number,found.Start,found.End)
+		if err!=nil{return r,err}
+		id,err:=inserted.LastInsertId()
+		if err!=nil{return r,err}
+		r.ReaderID=int(id)
+		r.ReaderPages=readerPages(found.Start,found.End)
 		r.Message = "✅ رزرو شد: " + found.Label + "\nپس از قرائت، از «رزروهای من» پایان را ثبت کنید."
 		r.Announcement = fmt.Sprintf("📖 %s، %s را رزرو کرد.", q.Name, announcementLabel(q.Kind,found.Number,found.Start,found.End))
+	case "reader":
+		var a,z int
+		err:=tx.QueryRow("SELECT start,end FROM claims WHERE id=? AND group_id=? AND cycle=? AND user_id=? AND status='reserved'",q.ID,q.Group,c,q.User).Scan(&a,&z)
+		if errors.Is(err,sql.ErrNoRows) {r.Message="این رزرو فعال متعلق به شما نیست.";break}
+		if err!=nil{return r,err}
+		r.ReaderID=q.ID
+		r.ReaderPages=readerPages(a,z)
+		r.Message="مطالعه رزرو شما"
 	case "mine":
 		r.Entries, e = getEntries(tx, q.Group, c, q.User)
 		r.Message = "قرائت‌های من"
@@ -593,6 +609,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 		case "reset_dashboard":
 			// Only use if the previous dashboard was manually deleted.
 			_,e=tx.Exec("UPDATE group_bot_state SET message_id='',digest='',pinned=0 WHERE group_id=?",id)
+			if e==nil {_,e=tx.Exec("DELETE FROM group_dashboard_media WHERE group_id=?",id)}
 		case "cancel":
 			var claim int
 			claim, e = strconv.Atoi(r.Form.Get("claim"))
@@ -706,6 +723,7 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/action", s.api)
 	mux.HandleFunc("GET /api/outbox", s.outbox)
+	mux.HandleFunc("GET /read",readerWeb)
 	mux.HandleFunc("GET /api/groups", s.botGroups)
 	mux.HandleFunc("GET /api/dashboards", s.botDashboards)
 	mux.HandleFunc("POST /api/dashboard", s.saveDashboard)
