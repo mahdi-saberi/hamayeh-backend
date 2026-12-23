@@ -65,6 +65,7 @@ type response struct {
 	Options                          []option
 	Entries                          []entry
 	People                           []person
+	UndoID int `json:",omitempty"`
 	ReaderID int `json:",omitempty"`
 	ReaderPages []readerPage `json:",omitempty"`
 }
@@ -303,6 +304,23 @@ func available(k string, entries []entry) []option {
 	}
 	return out
 }
+// Corrections only apply to the currently open cycle. An empty user is reserved
+// for the authenticated admin handler; bot requests always carry an owner ID.
+func readClaim(tx *sql.Tx, group string, cycle, id int, user string) (entry,error) {
+ var v entry
+ query:="SELECT id,cycle,number,start,end,name,kind,status FROM claims WHERE group_id=? AND cycle=? AND id=? AND status='read'"
+ args:=[]any{group,cycle,id}
+ if user!=""{query+=" AND user_id=?";args=append(args,user)}
+ err:=tx.QueryRow(query,args...).Scan(&v.ID,&v.Cycle,&v.Number,&v.Start,&v.End,&v.Name,&v.Kind,&v.Status)
+ return v,err
+}
+func releaseRead(tx *sql.Tx,group string,v entry) error {
+ res,err:=tx.Exec("UPDATE claims SET status='cancelled',read_at=NULL WHERE group_id=? AND cycle=? AND id=? AND status='read'",group,v.Cycle,v.ID)
+ if err!=nil{return err};n,err:=res.RowsAffected();if err!=nil{return err};if n!=1{return sql.ErrNoRows};return nil
+}
+func correctionNotice(v entry) string {
+ return fmt.Sprintf("↩️ ثبت تلاوت %s توسط %s اصلاح شد؛ این محدوده دوباره آزاد است.",announcementLabel(v.Kind,v.Number,v.Start,v.End),v.Name)
+}
 func (s *server) action(q request) (response, error) {
 	tx, e := s.db.Begin()
 	if e != nil {
@@ -311,7 +329,7 @@ func (s *server) action(q request) (response, error) {
 	defer tx.Rollback()
 	r := response{}
 	completionNotice := ""
-	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel"
+	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel" || q.Action == "undo"
 	if mut && q.Event != "" {
 		var cached string
 		e = tx.QueryRow("SELECT result FROM events WHERE id=?", q.Group+":"+q.Event).Scan(&cached)
@@ -397,7 +415,20 @@ func (s *server) action(q request) (response, error) {
 	case "mine":
 		r.Entries, e = getEntries(tx, q.Group, c, q.User)
 		r.Message = "قرائت‌های من"
-	case "read", "cancel":
+	case "undo_preview","undo":
+        if q.User==""{r.Message="درخواست نامعتبر.";break}
+        v,err:=readClaim(tx,q.Group,c,q.ID,q.User)
+        if errors.Is(err,sql.ErrNoRows){r.Message="تلاوت ثبت‌شده متعلق به شما در ختم جاری یافت نشد. ختم‌های کامل قابل اصلاح نیستند.";break}
+        if err!=nil{return r,err}
+        if q.Action=="undo_preview"{
+            r.UndoID=v.ID
+            r.Message="آیا ثبت تلاوت "+label(v.Kind,v.Number,v.Start,v.End)+" را لغو می‌کنید؟ این محدوده برای همه همراهان دوباره آزاد خواهد شد."
+            break
+        }
+        if err=releaseRead(tx,q.Group,v);err!=nil{return r,err}
+        r.Message="↩️ تأیید تلاوت لغو شد و محدوده دوباره برای رزرو آزاد است."
+        r.Announcement=correctionNotice(v)
+    case "read", "cancel":
 		status := "read"
 		if q.Action == "cancel" {
 			status = "cancelled"
@@ -439,7 +470,7 @@ func (s *server) action(q request) (response, error) {
 			}
 			completionNotice = fmt.Sprintf("🌿 ختم شماره %d کامل شد!\nخداوند تلاوت همه همراهان را قبول کند.\nختم شماره %d آغاز شد.",c,c+1)
 			r.Message += "\nختم کامل شد؛ دور بعدی آغاز شد."
-		}
+		} else {r.UndoID=q.ID}
 	default:
 		r.Message = "درخواست نامعتبر."
 	}
@@ -449,7 +480,7 @@ func (s *server) action(q request) (response, error) {
 	if r.Announcement!="" {
 		var reserve,read,cancel bool
 		if e=tx.QueryRow("SELECT COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",q.Group).Scan(&reserve,&read,&cancel);e!=nil{return r,e}
-		if (q.Action=="reserve"&&reserve)||(q.Action=="read"&&read)||(q.Action=="cancel"&&cancel) {
+		if (q.Action=="reserve"&&reserve)||(q.Action=="read"&&read)||(q.Action=="cancel"&&cancel)||(q.Action=="undo"&&(read||cancel)) {
 			if _,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",q.Group,r.Announcement);e!=nil{return r,e}
 		}
 	}
@@ -655,6 +686,21 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			}
 			e = deleteGroup(tx,id)
 			if errors.Is(e,sql.ErrNoRows) {http.Error(w,"گروه یافت نشد.",404);return}
+        case "undo_read":
+            claim,err:=strconv.Atoi(r.Form.Get("claim"))
+            if err!=nil||claim<=0||r.Form.Get("confirm")!="yes"{http.Error(w,"Invalid correction",400);return}
+            c,err:=current(tx,id)
+            if errors.Is(err,sql.ErrNoRows){http.Error(w,"ختم جاری یافت نشد.",404);return}
+            if err!=nil{e=err;break}
+            v,err:=readClaim(tx,id,c,claim,"")
+            if errors.Is(err,sql.ErrNoRows){http.Error(w,"تلاوت در ختم جاری یافت نشد.",409);return}
+            if err!=nil{e=err;break}
+            e=releaseRead(tx,id,v)
+            if e==nil{
+                var notify bool
+                e=tx.QueryRow("SELECT COALESCE(s.notify_read,1) OR COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",id).Scan(&notify)
+                if e==nil&&notify{_,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",id,correctionNotice(v))}
+            }
 		case "cancel":
 			var claim int
 			claim, e = strconv.Atoi(r.Form.Get("claim"))

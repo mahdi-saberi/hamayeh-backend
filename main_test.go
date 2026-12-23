@@ -272,3 +272,60 @@ func TestDeleteGroupAdmin(t *testing.T) {
  if r:=act(t,s,request{Action:"status",Group:"-1"});r.Cycle!=0{t.Fatal("deleted group still active")}
  if w:=post("-1",csrf);w.Code!=404{t.Fatalf("repeat delete=%d",w.Code)}
 }
+
+func TestUndoReadingOwnerAndAvailability(t *testing.T) {
+ s:=fixture(t)
+ r:=act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
+ id:=r.ReaderID
+ r=act(t,s,request{Action:"read",ID:id,Event:"read"})
+ if r.UndoID!=id{t.Fatal("missing undo button")}
+ r=act(t,s,request{Action:"undo_preview",ID:id,User:"other"})
+ if r.UndoID!=0{t.Fatal("another user can preview correction")}
+ r=act(t,s,request{Action:"undo",ID:id,User:"other"})
+ r=act(t,s,request{Action:"undo",ID:id,Group:"-2"})
+ if r.Announcement!=""{t.Fatal("other group modified")}
+ r=act(t,s,request{Action:"status"})
+ if r.Read!=7{t.Fatal("read changed without permission")}
+ r=act(t,s,request{Action:"undo_preview",ID:id})
+ if r.UndoID!=id{t.Fatal("owner preview missing")}
+ r=act(t,s,request{Action:"undo",ID:id,Event:"undo"})
+ if r.Announcement==""{t.Fatal("correction not applied")}
+ act(t,s,request{Action:"undo",ID:id,Event:"undo"})
+ r=act(t,s,request{Action:"status"})
+ if r.Read!=0||r.Reserved!=0||len(r.People)!=0{t.Fatalf("incorrect totals %+v",r)}
+ r=act(t,s,request{Action:"reserve",User:"other",Kind:"page",Number:1,Cycle:1,ID:0})
+ if r.ReaderID==0||r.ReaderID==id{t.Fatal("not released")}
+ act(t,s,request{Action:"undo",ID:id})
+ r=act(t,s,request{Action:"status"})
+ if r.Reserved!=7{t.Fatal("stale correction affected new claim")}
+ var n int
+ if err:=s.db.QueryRow("SELECT count(*) FROM outbox WHERE message LIKE '↩️%'").Scan(&n);err!=nil||n!=1{t.Fatalf("duplicate correction: %d %v",n,err)}
+}
+func TestUndoReadingCompletedCycle(t *testing.T) {
+ s:=fixture(t)
+ r:=act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
+ id:=r.ReaderID
+ act(t,s,request{Action:"read",ID:id})
+ if _,err:=s.db.Exec("UPDATE cycles SET completed=CURRENT_TIMESTAMP WHERE group_id='-1' AND number=1; INSERT INTO cycles(group_id,number) VALUES('-1',2)");err!=nil{t.Fatal(err)}
+ r=act(t,s,request{Action:"undo",ID:id})
+ if r.Announcement!=""||r.Cycle!=2{t.Fatal("old cycle modified")}
+ var status string
+ if err:=s.db.QueryRow("SELECT status FROM claims WHERE id=?",id).Scan(&status);err!=nil||status!="read"{t.Fatal("history changed")}
+}
+func TestAdminUndoReading(t *testing.T) {
+ s:=fixture(t)
+ s.botKey="key-123456789012345678901234"
+ s.adminPassword="password-123456"
+ a:=act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
+ act(t,s,request{Action:"read",ID:a.ReaderID})
+ csrf:=fmt.Sprintf("%x",sha256.Sum256([]byte("csrf:"+s.botKey+":"+s.adminPassword)))
+ post:=func(group,confirm string)int{
+  v:=url.Values{"action":{"undo_read"},"group":{group},"claim":{fmt.Sprint(a.ReaderID)},"confirm":{confirm},"csrf":{csrf}}
+  r:=httptest.NewRequest("POST","/",strings.NewReader(v.Encode()))
+  r.Header.Set("Content-Type","application/x-www-form-urlencoded");r.SetBasicAuth("admin",s.adminPassword)
+  w:=httptest.NewRecorder();s.admin(w,r);return w.Code
+ }
+ if post("-1","no")!=400||post("-2","yes")!=409||post("-1","yes")!=303{t.Fatal("admin correction failed")}
+ r:=act(t,s,request{Action:"status"})
+ if r.Read!=0{t.Fatal("admin did not release")}
+}

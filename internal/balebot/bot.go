@@ -78,6 +78,7 @@ type Response struct {
 	Read, Reserved, Completed int
 	Options []Option
 	Entries []Entry
+	UndoID int
 	ReaderID int
 	ReaderPages []readerPage
 }
@@ -345,6 +346,8 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	case "menu", "welcome":
 		q.Action = "status"
 	case "status", "mine":
+	case "undo_list":
+		if len(parts)!=2{return nil};var e error;offset,e=strconv.Atoi(parts[1]);if e!=nil||offset<0{return nil};q.Action="mine"
 	case "list", "jump":
 		if len(parts) != 3 || labels[parts[1]] == "" {
 			return nil
@@ -377,7 +380,7 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 		q.ID,e=strconv.Atoi(parts[1]);if e!=nil||q.ID<=0{return nil}
 		offset,e=strconv.Atoi(parts[2]);if e!=nil||offset<0{return nil}
 		q.Action="reader"
-	case "read", "cancel":
+	case "read", "cancel","undo_preview","undo":
 		if len(parts) != 2 {
 			return nil
 		}
@@ -423,7 +426,15 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	if q.Action == "reserve" {
 		text = strings.Replace(text, "✅ رزرو شد: ", "✅ سهم قرائت شما ثبت شد\n\n", 1)
 	}
-	if q.Action == "mine" {
+	if q.Action=="undo_preview" && res.UndoID>0 {
+       buttons=[][]Button{{{"بله، آزاد شود",fmt.Sprintf("undo:%d",res.UndoID)}},{{"انصراف","mine"}}}
+    }
+    if q.Action=="read" && res.UndoID>0 {
+       buttons=append([][]Button{{{"↩️ اشتباهی تأیید کردم",fmt.Sprintf("undo_preview:%d",res.UndoID)}}},buttons...)
+    }
+    if q.Action=="mine" && parts[0]=="undo_list" {
+       text,buttons=undoOptions(res,offset)
+    } else if q.Action == "mine" {
 		buttons = nil
 		text = "🔖 رزروهای من | "+group.Title
 		read:=0
@@ -435,14 +446,28 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 				buttons = append(buttons, []Button{{fa(fmt.Sprintf("✅ خواندم: %s %d", labels[v.Kind], v.Number)), fmt.Sprintf("read:%d", v.ID)}, {"لغو رزرو", fmt.Sprintf("cancel:%d", v.ID)}})
 			}
 		}
-		if len(buttons) == 0 {
-			text += "\nرزرو فعال ندارید."
-		}
+		if len(buttons) == 0 {text += "\nرزرو فعال ندارید."}
+        if read>0 {buttons=append(buttons,[]Button{{"↩️ اصلاح تلاوت ثبت‌شده","undo_list:0"}})}
 		text+=fa(fmt.Sprintf("\n\nآیات تلاوت‌شده شما در این ختم: %d",read))
 		buttons = append(buttons, []Button{{"منوی اصلی", "menu"}})
 	}
 	if data!="menu" && q.Action!="mine" {text=group.Title+"\n\n"+text}
 	return b.send(ctx,privateChat,text,scopeButtons(group.ID,buttons))
+}
+func undoOptions(r Response,offset int)(string,[][]Button){
+ var items []Entry
+ for _,v:=range r.Entries{if v.Status=="read"{items=append(items,v)}}
+ if len(items)==0{return "تلاوت ثبت‌شده‌ای در ختم جاری ندارید.",[][]Button{{{"رزروهای من","mine"}}}}
+ if offset>=len(items){offset=((len(items)-1)/8)*8}
+ end:=min(offset+8,len(items))
+ text:=fa(fmt.Sprintf("↩️ اصلاح تلاوت ثبت‌شده\nختم شماره %d | %d تا %d از %d\nمحدوده اشتباه را انتخاب کنید.",r.Cycle,offset+1,end,len(items)))
+ var rows [][]Button
+ for _,v:=range items[offset:end]{rows=append(rows,[]Button{{fa(v.Label),fmt.Sprintf("undo_preview:%d",v.ID)}})}
+ var nav []Button
+ if offset>0{nav=append(nav,Button{"قبلی",fmt.Sprintf("undo_list:%d",max(0,offset-8))})}
+ if end<len(items){nav=append(nav,Button{"بعدی",fmt.Sprintf("undo_list:%d",end)})}
+ if len(nav)>0{rows=append(rows,nav)}
+ return text,append(rows,[]Button{{"رزروهای من","mine"}})
 }
 func (b *Bot) outbox(ctx context.Context) {
 	var msgs []Outbox
