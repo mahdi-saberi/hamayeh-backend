@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"hamayeh/backend/internal/balebot"
+
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -195,7 +197,7 @@ func report(tx *sql.Tx, g string, c int) (response, error) {
 }
 func reportText(r response) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "📖 هم‌آیه | ختم %d\nپیشرفت: %.1f%% (%d از %d آیه)\nرزرو: %d آیه | آزاد: %d آیه\nختم‌های کامل: %d\n", r.Cycle, float64(r.Read)*100/total, r.Read, total, r.Reserved, total-r.Read-r.Reserved, r.Completed)
+	fmt.Fprintf(&b, "📖 هم‌تلاوت | ختم %d\nپیشرفت: %.1f%% (%d از %d آیه)\nرزرو: %d آیه | آزاد: %d آیه\nختم‌های کامل: %d\n", r.Cycle, float64(r.Read)*100/total, r.Read, total, r.Reserved, total-r.Read-r.Reserved, r.Completed)
 	for _, p := range r.People {
 		fmt.Fprintf(&b, "• %s: %d جزء، %d حزب، %d نوبت صفحه؛ %d آیه\n", p.Name, p.Juz, p.Hizb, p.Page, p.Verses)
 	}
@@ -473,7 +475,7 @@ func (s *server) groups() ([]group, error) {
 func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 	u, p, ok := r.BasicAuth()
 	if !ok || !equal(u, "admin") || !equal(p, s.adminPassword) {
-		w.Header().Set("WWW-Authenticate", `Basic realm="Hamayeh", charset="UTF-8"`)
+		w.Header().Set("WWW-Authenticate", `Basic realm="Hamtalavat", charset="UTF-8"`)
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
@@ -704,6 +706,11 @@ func main() {
 		defer cancel()
 		h.Shutdown(c)
 	}()
+	if token := strings.TrimSpace(os.Getenv("BALE_TOKEN")); token != "" {
+		go balebot.Run(ctx, token, "http://127.0.0.1:"+env("PORT", "8080"), key)
+	} else {
+		log.Print("Bale bot disabled: BALE_TOKEN not configured")
+	}
 	log.Print("Listening on ", h.Addr)
 	if e = h.ListenAndServe(); e != nil && !errors.Is(e, http.ErrServerClosed) {
 		log.Fatal(e)
