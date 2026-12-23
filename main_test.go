@@ -2,7 +2,10 @@ package main
 
 import (
 	"fmt"
+	"html/template"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -122,5 +125,26 @@ func TestCancel(t *testing.T) {
 	r = act(t, s, request{Action: "list", Kind: "page"})
 	if r.Options[0].Number != 1 {
 		t.Fatal("not released")
+	}
+}
+
+func TestAdminAndAPI(t *testing.T) {
+	s := fixture(t)
+	s.botKey = "key-123456789012345678901234"
+	s.adminPassword = "password-123456"
+	s.ui = template.Must(template.New("admin").Funcs(template.FuncMap{"pct": func(n int) string { return fmt.Sprintf("%.1f", float64(n)*100/total) }, "label": label, "free": func(a, b int) int { return total - a - b }}).Parse(adminHTML))
+	r := httptest.NewRequest("GET", "/?group=-1", nil)
+	r.SetBasicAuth("admin", s.adminPassword)
+	w := httptest.NewRecorder()
+	s.admin(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "ختم شماره 1") || strings.Contains(w.Body.String(), "ZgotmplZ") {
+		t.Fatalf("admin failed: %d %s", w.Code, w.Body.String())
+	}
+	apiReq := httptest.NewRequest("POST", "/api/action", strings.NewReader(`{"Action":"reserve","Group":"-1","User":"42","Name":"test","Kind":"juz","Number":1,"Cycle":1,"ID":0}`))
+	apiReq.Header.Set("Authorization", "Bearer "+s.botKey)
+	apiRes := httptest.NewRecorder()
+	s.api(apiRes, apiReq)
+	if apiRes.Code != 200 || !strings.Contains(apiRes.Body.String(), "رزرو شد") {
+		t.Fatalf("API failed: %d %s", apiRes.Code, apiRes.Body.String())
 	}
 }
