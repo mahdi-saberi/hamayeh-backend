@@ -143,6 +143,7 @@ func TestAdminAndAPI(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "ختم شماره 1") || strings.Contains(w.Body.String(), "ZgotmplZ") {
 		t.Fatalf("admin failed: %d %s", w.Code, w.Body.String())
 	}
+	for _,piece:=range []string{"site-header","group-picker","nav-inner","/admin-header.jpg","#allocations","#settings"}{if !strings.Contains(w.Body.String(),piece){t.Fatalf("admin layout missing %s",piece)}}
 	apiReq := httptest.NewRequest("POST", "/api/action", strings.NewReader(`{"Action":"reserve","Group":"-1","User":"42","Name":"test","Kind":"juz","Number":1,"Cycle":1,"ID":0}`))
 	apiReq.Header.Set("Authorization", "Bearer "+s.botKey)
 	apiRes := httptest.NewRecorder()
