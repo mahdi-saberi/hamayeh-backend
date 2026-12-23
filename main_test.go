@@ -213,3 +213,23 @@ func TestDashboardStateRoundTrip(t *testing.T) {
 	for _,d:=range ds{if d.Group=="-1"{found=true;if d.Cycle!=1||d.Reserved!=7||d.MessageID!="83"||!d.Pinned{t.Fatalf("invalid state %+v",d)}}}
 	if !found{t.Fatal("dashboard missing")}
 }
+
+func TestReaderClaimOwner(t *testing.T) {
+ s:=fixture(t)
+ r:=act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
+ if r.ReaderID==0||len(r.ReaderPages)!=1||r.ReaderPages[0].Page!=1||r.ReaderPages[0].Partial{t.Fatalf("bad reading range %+v",r)}
+ q:=act(t,s,request{Action:"reader",ID:r.ReaderID,User:"other"})
+ if q.ReaderID!=0{t.Fatal("other user accessed claim")}
+ q=act(t,s,request{Action:"reader",ID:r.ReaderID})
+ if q.ReaderID!=r.ReaderID||len(q.ReaderPages)!=1{t.Fatal("owner reading range missing")}
+}
+func TestReaderRanges(t *testing.T) {
+ p:=readerPages(1,8)
+ if len(p)!=2||p[0].Page!=1||p[0].Start!=1||p[0].End!=7||!p[0].Partial||p[1].Page!=2||p[1].Start!=7||p[1].End!=8{t.Fatalf("bad range %+v",p)}
+ w:=httptest.NewRecorder()
+ readerWeb(w,httptest.NewRequest("GET","/read?page=1&start=1&end=3",nil))
+ if w.Code!=200||!strings.Contains(w.Body.String(),"audio/ayah/001002.mp3")||!strings.Contains(w.Body.String(),"audio/ayah/001003.mp3")||strings.Contains(w.Body.String(),"audio/page/1.mp3"){t.Fatalf("bad partial reader %d %s",w.Code,w.Body.String())}
+ w=httptest.NewRecorder()
+ readerWeb(w,httptest.NewRequest("GET","/read?page=1&start=0&end=8",nil))
+ if w.Code!=400{t.Fatalf("invalid range accepted: %d",w.Code)}
+}

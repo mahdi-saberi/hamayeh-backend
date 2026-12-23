@@ -1,0 +1,43 @@
+package balebot
+
+import (
+ "context"
+ "fmt"
+ "strings"
+ "log"
+)
+
+type readerPage struct {Page,Start,End int;Label string;Partial bool}
+func readerURL(p readerPage) string {
+ return fmt.Sprintf("%s/read?page=%d&start=%d&end=%d",strings.TrimRight(env("PUBLIC_BASE_URL","https://hamtalavat.darkube.ir"),"/"),p.Page,p.Start,p.End)
+}
+func (b *Bot) showReading(ctx context.Context,chat,group string,r Response,index int,audio,justReserved bool) error {
+ if index<0||index>=len(r.ReaderPages){return b.send(ctx,chat,"صفحه موردنظر در این رزرو وجود ندارد.",scopeButtons(group,menu()))}
+ p:=r.ReaderPages[index]
+ if p.Page<1||p.Page>604{return b.send(ctx,chat,"شماره صفحه معتبر نیست.",scopeButtons(group,menu()))}
+ caption:=fa(fmt.Sprintf("📖 %s\nصفحه %d از %d صفحه رزرو",p.Label,index+1,len(r.ReaderPages)))
+ if justReserved{caption="✅ سهم قرائت شما رزرو شد.\n\n"+caption}
+ if p.Partial{caption+="\nفقط آیات مشخص‌شده در عنوان را تلاوت کنید؛ تصویر کل صفحه است."}
+ caption+="\nمنبع: myQuran CDN"
+ var rows [][]Button
+ var nav []Button
+ if index>0{nav=append(nav,Button{"صفحه قبلی",fmt.Sprintf("study:%d:%d",r.ReaderID,index-1)})}
+ if index+1<len(r.ReaderPages){nav=append(nav,Button{"صفحه بعدی",fmt.Sprintf("study:%d:%d",r.ReaderID,index+1)})}
+ if len(nav)>0{rows=append(rows,nav)}
+ rows=append(rows,[]Button{{"🎧 پخش صوت ترتیل",fmt.Sprintf("audio:%d:%d",r.ReaderID,index)}})
+ // Only explicit user confirmation marks the full reserved range read.
+ rows=append(rows,[]Button{{"✅ پایان کل رزرو",fmt.Sprintf("read:%d",r.ReaderID)}},[]Button{{"رزروهای من","mine"}})
+ scoped:=scopeButtons(group,rows)
+ link:=readerURL(p)
+ if audio {
+  if !p.Partial {
+   url:=fmt.Sprintf("https://cdn.myquran.com/audio/page/%d.mp3",p.Page)
+   if e:=b.call(ctx,"sendAudio",map[string]any{"chat_id":chat,"audio":url,"caption":fa(fmt.Sprintf("ترتیل صفحه %d | منبع: myQuran",p.Page))},nil);e==nil{return nil}else{log.Printf("page audio: %v",e)}
+  }
+  return b.send(ctx,chat,"🎧 پخش صوت محدوده انتخابی در قرآن‌خوان:\n"+link,scoped)
+ }
+ caption+="\n\nمشاهده با کیفیت اصلی و پخش صوت:\n"+link
+ url:=fmt.Sprintf("https://cdn.myquran.com/img/page/%d.png",p.Page)
+ if e:=b.call(ctx,"sendPhoto",map[string]any{"chat_id":chat,"photo":url,"caption":caption,"reply_markup":map[string]any{"inline_keyboard":scoped}},nil);e==nil{return nil}else{log.Printf("page photo: %v",e)}
+ return b.send(ctx,chat,caption,scoped)
+}

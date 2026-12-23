@@ -78,6 +78,8 @@ type Response struct {
 	Read, Reserved, Completed int
 	Options []Option
 	Entries []Entry
+	ReaderID int
+	ReaderPages []readerPage
 }
 type Outbox struct {
 	ID             int
@@ -124,7 +126,8 @@ func (b *Bot) call(ctx context.Context, method string, body any, result any) err
 		if res.StatusCode!=200 { return fmt.Errorf("Bale %s HTTP %d",method,res.StatusCode) }
 		return e
 	}
-	if method=="editMessageText" && strings.Contains(strings.ToLower(v.Description),"not modified") {return nil}
+	if (method=="editMessageText"||method=="editMessageCaption"||method=="editMessageMedia") && strings.Contains(strings.ToLower(v.Description),"not modified") {return nil}
+	if method=="deleteMessage" && (strings.Contains(strings.ToLower(v.Description),"message to delete not found") || strings.Contains(strings.ToLower(v.Description),"message not found")) {return nil}
 	if res.StatusCode!=200 {return fmt.Errorf("Bale %s HTTP %d",method,res.StatusCode)}
 	if !v.OK {return fmt.Errorf("Bale %s rejected request",method)}
 	if result != nil {
@@ -368,6 +371,12 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 			return nil
 		}
 		if parts[0] == "preview" { q.Action = "list" }
+	case "study","audio":
+		if len(parts)!=3{return nil}
+		var e error
+		q.ID,e=strconv.Atoi(parts[1]);if e!=nil||q.ID<=0{return nil}
+		offset,e=strconv.Atoi(parts[2]);if e!=nil||offset<0{return nil}
+		q.Action="reader"
 	case "read", "cancel":
 		if len(parts) != 2 {
 			return nil
@@ -387,6 +396,12 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	text, buttons := fa(res.Message), menu()
 	if res.Cycle==0 {
 		return b.send(ctx,privateChat,"این گروه دیگر فعال نیست.",[][]Button{{{"انتخاب گروه","groups"}}})
+	}
+	if q.Action=="reader" && res.ReaderID>0 {
+		return b.showReading(ctx,privateChat,group.ID,res,offset,parts[0]=="audio",false)
+	}
+	if q.Action=="reserve" && res.ReaderID>0 && len(res.ReaderPages)>0 {
+		return b.showReading(ctx,privateChat,group.ID,res,0,false,true)
 	}
 	if data=="welcome" {
 		theme:=themeFor(time.Now())
@@ -416,6 +431,7 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 			if v.Status=="read" {read+=v.End-v.Start}
 			if v.Status == "reserved" {
 				text += fa(fmt.Sprintf("\n\n📖 %s\n%d آیه", v.Label, v.End-v.Start))
+				buttons = append(buttons, []Button{{fa(fmt.Sprintf("📖 مطالعه: %s %d",labels[v.Kind],v.Number)),fmt.Sprintf("study:%d:0",v.ID)}})
 				buttons = append(buttons, []Button{{fa(fmt.Sprintf("✅ خواندم: %s %d", labels[v.Kind], v.Number)), fmt.Sprintf("read:%d", v.ID)}, {"لغو رزرو", fmt.Sprintf("cancel:%d", v.ID)}})
 			}
 		}
