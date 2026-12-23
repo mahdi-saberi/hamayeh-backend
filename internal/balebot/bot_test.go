@@ -210,3 +210,11 @@ func TestOutboxDashboardDeletion(t *testing.T) {
  b.outbox(context.Background())
  if deleted!=1||acked!=1{t.Fatalf("deleted=%d acked=%d",deleted,acked)}
 }
+
+func TestUndoOptionsPagination(t *testing.T){
+ r:=Response{Cycle:1}
+ for i:=1;i<=10;i++{r.Entries=append(r.Entries,Entry{ID:i,Label:"صفحه",Status:"read"})}
+ r.Entries=append(r.Entries,Entry{ID:99,Status:"reserved"})
+ _,buttons:=undoOptions(r,8)
+ if len(buttons)!=4||buttons[0][0].Data!="undo_preview:9"||buttons[1][0].Data!="undo_preview:10"||buttons[2][0].Data!="undo_list:0"{t.Fatalf("bad correction list %+v",buttons)}
+}
