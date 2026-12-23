@@ -439,7 +439,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	if q.Action == "reserve" {
 		text = strings.Replace(text, "✅ رزرو شد: ", "✅ سهم قرائت شما ثبت شد\n\n", 1)
 	}
-	if q.Action=="extend" && res.ExpiresAt>0 {text+="\n"+deadlineText(res.ExpiresAt);buttons=[][]Button{{{"رزروهای من","mine"}},{{"منوی اصلی","menu"}}}}
+	if q.Action=="extend" && res.ExpiresAt>0 {text+="\n"+deadlineText(res.ExpiresAt)+"\n"+deadlinePolicy(res.Extended);buttons=[][]Button{{{"رزروهای من","mine"}},{{"منوی اصلی","menu"}}}}
 	if q.Action=="undo_preview" && res.UndoID>0 {
        buttons=[][]Button{{{"بله، آزاد شود",fmt.Sprintf("undo:%d",res.UndoID)}},{{"انصراف","mine"}}}
     }
@@ -464,6 +464,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 		}
 		if len(buttons) == 0 {text += "\nرزرو فعال ندارید."}
         if read>0 {buttons=append(buttons,[]Button{{"↩️ اصلاح تلاوت ثبت‌شده","undo_list:0"}})}
+		for _,v:=range res.Entries{if v.Status=="reserved"&&v.ExpiresAt>0{text+="\n\nاگر تا پایان مهلت تلاوت را ثبت نکنید و مهلت را تمدید نکنید، محدوده خودکار آزاد می‌شود. هر رزرو فقط یک بار قابل تمدید است.";break}}
 		text+=fa(fmt.Sprintf("\n\nآیات تلاوت‌شده شما در این ختم: %d",read))
 		buttons = append(buttons, []Button{{"منوی اصلی", "menu"}})
 	}

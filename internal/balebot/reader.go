@@ -6,6 +6,7 @@ import (
  "strings"
  "log"
  "time"
+ "hamayeh/backend/internal/persiantime"
 )
 
 type readerPage struct {Page,Start,End int;Label string;Partial bool}
@@ -19,7 +20,7 @@ func (b *Bot) showReading(ctx context.Context,chat,group string,r Response,index
  caption:=fa(fmt.Sprintf("📖 %s\nصفحه %d از %d صفحه رزرو",p.Label,index+1,len(r.ReaderPages)))
  if justReserved{caption="✅ سهم قرائت شما رزرو شد.\n\n"+caption}
  if p.Partial{caption+="\nفقط آیات مشخص‌شده در عنوان را تلاوت کنید؛ تصویر کل صفحه است."}
- if r.ExpiresAt>0{caption+="\n"+deadlineText(r.ExpiresAt);if r.Extended{caption+=" | تمدید شده"}}
+ if r.ExpiresAt>0{caption+="\n\n"+deadlineText(r.ExpiresAt)+"\n"+deadlinePolicy(r.Extended)}
  caption+="\nمنبع: myQuran CDN"
  var rows [][]Button
  var nav []Button
@@ -50,5 +51,10 @@ func deadlineText(unix int64)string{
  if mins<=0{return "⏳ مهلت رزرو پایان یافته است."}
  var s string
  if mins>=1440{s=fmt.Sprintf("%d روز و %d ساعت",mins/1440,(mins%1440)/60)}else if mins>=60{s=fmt.Sprintf("%d ساعت و %d دقیقه",mins/60,mins%60)}else{s=fmt.Sprintf("%d دقیقه",mins)}
- return "⏳ مهلت باقی‌مانده: "+fa(s)
+ return "⏳ تا "+persiantime.Format(unix)+" برای تلاوت و ثبت آن فرصت دارید.\nزمان باقی‌مانده: "+fa(s)
+}
+
+func deadlinePolicy(extended bool)string{
+ if extended{return "مهلت این رزرو قبلاً تمدید شده است. اگر تا پایان مهلت تلاوت را ثبت نکنید، محدوده خودکار آزاد می‌شود."}
+ return "اگر تا پایان مهلت موفق به ثبت تلاوت نشوید و مهلت را تمدید نکنید، محدوده به‌صورت خودکار آزاد می‌شود. امکان یک بار تمدید دارید."
 }

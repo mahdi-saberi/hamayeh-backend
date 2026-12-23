@@ -6,6 +6,7 @@ import (
  "fmt"
  "log"
  "time"
+ "hamayeh/backend/internal/persiantime"
 )
 
 // Existing active reservations get a full default period from migration,
@@ -26,15 +27,15 @@ type dueClaim struct {
  id,number,start,end int
  group,user,name,kind,title string
  deadline int64
- reminder,notify bool
+ reminder,notify,extended bool
 }
 func sweepDeadlines(tx *sql.Tx,now int64)error{
- rows,err:=tx.Query(`SELECT a.id,a.group_id,a.user_id,a.name,a.kind,a.number,a.start,a.end,g.title,d.expires_at,d.reminded,COALESCE(s.notify_cancel,0)
+ rows,err:=tx.Query(`SELECT a.id,a.group_id,a.user_id,a.name,a.kind,a.number,a.start,a.end,g.title,d.expires_at,d.reminded,COALESCE(s.notify_cancel,0),d.extended
  FROM claim_deadlines d JOIN claims a ON a.id=d.claim_id JOIN groups g ON g.id=a.group_id LEFT JOIN group_bot_state s ON s.group_id=g.id
  WHERE a.status='reserved' AND d.expires_at<=? AND (d.expires_at<=? OR d.reminded=0)`,now+3600,now)
  if err!=nil{return err}
  var due []dueClaim
- for rows.Next(){var v dueClaim;if err=rows.Scan(&v.id,&v.group,&v.user,&v.name,&v.kind,&v.number,&v.start,&v.end,&v.title,&v.deadline,&v.reminder,&v.notify);err!=nil{rows.Close();return err};due=append(due,v)}
+ for rows.Next(){var v dueClaim;if err=rows.Scan(&v.id,&v.group,&v.user,&v.name,&v.kind,&v.number,&v.start,&v.end,&v.title,&v.deadline,&v.reminder,&v.notify,&v.extended);err!=nil{rows.Close();return err};due=append(due,v)}
  err=rows.Err();rows.Close();if err!=nil{return err}
  for _,v:=range due{
   name:=announcementLabel(v.kind,v.number,v.start,v.end)
@@ -44,7 +45,8 @@ func sweepDeadlines(tx *sql.Tx,now int64)error{
    continue
   }
   if v.reminder{continue}
-  msg:=fmt.Sprintf("⏳ یادآوری هم‌تلاوت | %s\nمهلت رزرو %s تا یک ساعت دیگر به پایان می‌رسد. برای ثبت تلاوت یا تمدید مهلت، «رزروهای من» را باز کنید.",v.title,name)
+  msg:=fmt.Sprintf("⏳ یادآوری هم‌تلاوت | %s\nتا %s برای ثبت تلاوت %s فرصت دارید. اگر تلاوت را ثبت نکنید، محدوده خودکار آزاد می‌شود.",v.title,persiantime.Format(v.deadline),name)
+  if !v.extended{msg+=" در صورت نیاز، از «رزروهای من» یک بار مهلت را تمدید کنید."}
   res,e:=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",v.group,msg);if e!=nil{return e}
   id,e:=res.LastInsertId();if e!=nil{return e}
   if _,e=tx.Exec("INSERT INTO outbox_private(id,claim_id,user_id,expires_at) VALUES(?,?,?,?)",id,v.id,v.user,v.deadline);e!=nil{return e}
@@ -70,5 +72,5 @@ func (v entry) DeadlineText() string{
  var s string
  if minutes>=1440{s=fmt.Sprintf("%d روز و %d ساعت",minutes/1440,(minutes%1440)/60)}else if minutes>=60{s=fmt.Sprintf("%d ساعت و %d دقیقه",minutes/60,minutes%60)}else{s=fmt.Sprintf("%d دقیقه",minutes)}
  if v.Extended{s+=" (تمدید شده)"}
- return s
+ return persiantime.Format(v.ExpiresAt)+" — "+s
 }
