@@ -53,6 +53,8 @@ type option struct {
 type entry struct {
 	ID, Cycle, Number, Start, End int
 	Name, Kind, Status, Label     string
+	ExpiresAt int64
+	Extended bool
 }
 type person struct {
 	Name                    string
@@ -66,12 +68,15 @@ type response struct {
 	Entries                          []entry
 	People                           []person
 	UndoID int `json:",omitempty"`
+	ExpiresAt int64 `json:",omitempty"`
+	Extended bool `json:",omitempty"`
 	ReaderID int `json:",omitempty"`
 	ReaderPages []readerPage `json:",omitempty"`
 }
 type group struct {
 	ID, Title string
 	Limit int
+	JuzHours,HizbHours,PageHours int
 	Daily bool
 	NotifyReserve, NotifyRead, NotifyCancel bool
 	DashboardID string
@@ -95,6 +100,10 @@ CREATE INDEX IF NOT EXISTS claims_user ON claims(group_id,user_id,status);
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,result TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS outbox_delete(id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,message_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS group_deadlines(group_id TEXT PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,juz_hours INTEGER NOT NULL DEFAULT 168 CHECK(juz_hours BETWEEN 1 AND 720),hizb_hours INTEGER NOT NULL DEFAULT 72 CHECK(hizb_hours BETWEEN 1 AND 720),page_hours INTEGER NOT NULL DEFAULT 24 CHECK(page_hours BETWEEN 1 AND 720));
+CREATE TABLE IF NOT EXISTS claim_deadlines(claim_id INTEGER PRIMARY KEY REFERENCES claims(id) ON DELETE CASCADE,expires_at INTEGER NOT NULL,duration_hours INTEGER NOT NULL,extended INTEGER NOT NULL DEFAULT 0,reminded INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS deadline_due ON claim_deadlines(expires_at);
+CREATE TABLE IF NOT EXISTS outbox_private(id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,claim_id INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS group_bot_state(
  group_id TEXT PRIMARY KEY REFERENCES groups(id), message_id TEXT NOT NULL DEFAULT '',
  digest TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
@@ -186,6 +195,7 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, e
 	}
+	if e=initializeDeadlines(db,time.Now().Unix());e!=nil{db.Close();return nil,e}
 	return db, nil
 }
 func current(tx *sql.Tx, g string) (int, error) {
@@ -194,13 +204,13 @@ func current(tx *sql.Tx, g string) (int, error) {
 	return c, e
 }
 func getEntries(tx *sql.Tx, g string, c int, user string) ([]entry, error) {
-	q := "SELECT id,cycle,number,start,end,name,kind,status FROM claims WHERE group_id=? AND cycle=? AND status!='cancelled'"
+	q := "SELECT a.id,a.cycle,a.number,a.start,a.end,a.name,a.kind,a.status,COALESCE(d.expires_at,0),COALESCE(d.extended,0) FROM claims a LEFT JOIN claim_deadlines d ON d.claim_id=a.id WHERE a.group_id=? AND a.cycle=? AND a.status!='cancelled'"
 	args := []any{g, c}
 	if user != "" {
-		q += " AND user_id=?"
+		q += " AND a.user_id=?"
 		args = append(args, user)
 	}
-	q += " ORDER BY start"
+	q += " ORDER BY a.start"
 	rows, e := tx.Query(q, args...)
 	if e != nil {
 		return nil, e
@@ -209,7 +219,7 @@ func getEntries(tx *sql.Tx, g string, c int, user string) ([]entry, error) {
 	out := []entry{}
 	for rows.Next() {
 		var v entry
-		if e = rows.Scan(&v.ID, &v.Cycle, &v.Number, &v.Start, &v.End, &v.Name, &v.Kind, &v.Status); e != nil {
+		if e = rows.Scan(&v.ID, &v.Cycle, &v.Number, &v.Start, &v.End, &v.Name, &v.Kind, &v.Status,&v.ExpiresAt,&v.Extended); e != nil {
 			return nil, e
 		}
 		v.Label = label(v.Kind, v.Number, v.Start, v.End)
@@ -329,7 +339,7 @@ func (s *server) action(q request) (response, error) {
 	defer tx.Rollback()
 	r := response{}
 	completionNotice := ""
-	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel" || q.Action == "undo"
+	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel" || q.Action == "undo" || q.Action == "extend"
 	if mut && q.Event != "" {
 		var cached string
 		e = tx.QueryRow("SELECT result FROM events WHERE id=?", q.Group+":"+q.Event).Scan(&cached)
@@ -349,6 +359,8 @@ func (s *server) action(q request) (response, error) {
 		return r, e
 	}
 	r.Cycle = c
+	now:=time.Now().Unix()
+	if e=sweepDeadlines(tx,now);e!=nil{return r,e}
 	switch q.Action {
 	case "status":
 		r, e = report(tx, q.Group, c)
@@ -400,18 +412,35 @@ func (s *server) action(q request) (response, error) {
 		if err!=nil{return r,err}
 		id,err:=inserted.LastInsertId()
 		if err!=nil{return r,err}
-		r.ReaderID=int(id)
+		hours,err:=deadlineHours(tx,q.Group,q.Kind)
+        if err!=nil{return r,err}
+        r.ExpiresAt=now+int64(hours)*3600
+        if _,err=tx.Exec("INSERT INTO claim_deadlines(claim_id,expires_at,duration_hours) VALUES(?,?,?)",id,r.ExpiresAt,hours);err!=nil{return r,err}
+        r.ReaderID=int(id)
 		r.ReaderPages=readerPages(found.Start,found.End)
 		r.Message = "✅ رزرو شد: " + found.Label + "\nپس از قرائت، از «رزروهای من» پایان را ثبت کنید."
 		r.Announcement = fmt.Sprintf("📖 %s، %s را رزرو کرد.", q.Name, announcementLabel(q.Kind,found.Number,found.Start,found.End))
 	case "reader":
 		var a,z int
-		err:=tx.QueryRow("SELECT start,end FROM claims WHERE id=? AND group_id=? AND cycle=? AND user_id=? AND status='reserved'",q.ID,q.Group,c,q.User).Scan(&a,&z)
+		err:=tx.QueryRow("SELECT a.start,a.end,COALESCE(d.expires_at,0),COALESCE(d.extended,0) FROM claims a LEFT JOIN claim_deadlines d ON d.claim_id=a.id WHERE a.id=? AND a.group_id=? AND a.cycle=? AND a.user_id=? AND a.status='reserved'",q.ID,q.Group,c,q.User).Scan(&a,&z,&r.ExpiresAt,&r.Extended)
 		if errors.Is(err,sql.ErrNoRows) {r.Message="این رزرو فعال متعلق به شما نیست.";break}
 		if err!=nil{return r,err}
 		r.ReaderID=q.ID
 		r.ReaderPages=readerPages(a,z)
 		r.Message="مطالعه رزرو شما"
+    case "extend":
+        var deadline int64
+        var hours int
+        var extended bool
+        err:=tx.QueryRow("SELECT d.expires_at,d.duration_hours,d.extended FROM claims a JOIN claim_deadlines d ON d.claim_id=a.id WHERE a.id=? AND a.group_id=? AND a.cycle=? AND a.user_id=? AND a.status='reserved'",q.ID,q.Group,c,q.User).Scan(&deadline,&hours,&extended)
+        if errors.Is(err,sql.ErrNoRows){r.Message="رزرو فعال پیدا نشد یا مهلت آن تمام شده است.";break}
+        if err!=nil{return r,err}
+        if extended{r.Message="مهلت این رزرو قبلاً تمدید شده است.";break}
+        r.ExpiresAt=deadline+int64(hours)*3600
+        r.Extended=true
+        if _,err=tx.Exec("UPDATE claim_deadlines SET expires_at=?,extended=1,reminded=0 WHERE claim_id=?",r.ExpiresAt,q.ID);err!=nil{return r,err}
+        if _,err=tx.Exec("DELETE FROM outbox WHERE id IN (SELECT id FROM outbox_private WHERE claim_id=?)",q.ID);err!=nil{return r,err}
+        r.Message="✅ مهلت رزرو یک بار تمدید شد."
 	case "mine":
 		r.Entries, e = getEntries(tx, q.Group, c, q.User)
 		r.Message = "قرائت‌های من"
@@ -532,9 +561,9 @@ func (s *server) outbox(w http.ResponseWriter, r *http.Request) {
 	}
 	type msg struct {
 		ID             int
-		Group, Message, DeleteMessageID string
+		Group, Message, DeleteMessageID, PrivateUser string
 	}
-	rows, e := s.db.Query("SELECT o.id,o.group_id,o.message,COALESCE(d.message_id,'') FROM outbox o LEFT JOIN outbox_delete d ON d.id=o.id ORDER BY o.id LIMIT 20")
+	rows, e := s.db.Query("SELECT o.id,o.group_id,o.message,COALESCE(d.message_id,''),COALESCE(p.user_id,'') FROM outbox o LEFT JOIN outbox_delete d ON d.id=o.id LEFT JOIN outbox_private p ON p.id=o.id LEFT JOIN claims a ON a.id=p.claim_id LEFT JOIN claim_deadlines cd ON cd.claim_id=a.id WHERE p.id IS NULL OR (a.status='reserved' AND p.expires_at=cd.expires_at AND p.expires_at>?) ORDER BY p.id IS NOT NULL,o.id LIMIT 20",time.Now().Unix())
 	if e != nil {
 		http.Error(w, "Database error", 500)
 		return
@@ -543,7 +572,7 @@ func (s *server) outbox(w http.ResponseWriter, r *http.Request) {
 	out := []msg{}
 	for rows.Next() {
 		var m msg
-		if e = rows.Scan(&m.ID, &m.Group, &m.Message, &m.DeleteMessageID); e != nil {
+		if e = rows.Scan(&m.ID, &m.Group, &m.Message, &m.DeleteMessageID,&m.PrivateUser); e != nil {
 			http.Error(w, "Database error", 500)
 			return
 		}
@@ -571,7 +600,7 @@ func (s *server) ack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s *server) groups() ([]group, error) {
-	rows, e := s.db.Query("SELECT g.id,g.title,g.max_active,g.daily,COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0),COALESCE(s.message_id,''),COALESCE(s.pinned,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id ORDER BY g.title")
+	rows, e := s.db.Query("SELECT g.id,g.title,g.max_active,g.daily,COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0),COALESCE(s.message_id,''),COALESCE(s.pinned,0),COALESCE(d.juz_hours,168),COALESCE(d.hizb_hours,72),COALESCE(d.page_hours,24) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id LEFT JOIN group_deadlines d ON d.group_id=g.id ORDER BY g.title")
 	if e != nil {
 		return nil, e
 	}
@@ -579,7 +608,7 @@ func (s *server) groups() ([]group, error) {
 	out := []group{}
 	for rows.Next() {
 		var g group
-		if e = rows.Scan(&g.ID, &g.Title, &g.Limit, &g.Daily,&g.NotifyReserve,&g.NotifyRead,&g.NotifyCancel,&g.DashboardID,&g.DashboardPinned); e != nil {
+		if e = rows.Scan(&g.ID, &g.Title, &g.Limit, &g.Daily,&g.NotifyReserve,&g.NotifyRead,&g.NotifyCancel,&g.DashboardID,&g.DashboardPinned,&g.JuzHours,&g.HizbHours,&g.PageHours); e != nil {
 			return nil, e
 		}
 		out = append(out, g)
@@ -672,6 +701,10 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			if e==nil {
 				_,e=tx.Exec("INSERT INTO group_bot_state(group_id,notify_reserve,notify_read,notify_cancel) VALUES(?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET notify_reserve=excluded.notify_reserve,notify_read=excluded.notify_read,notify_cancel=excluded.notify_cancel",id,r.Form.Get("notify_reserve")=="on",r.Form.Get("notify_read")=="on",r.Form.Get("notify_cancel")=="on")
 			}
+		case "deadlines":
+			j,je:=strconv.Atoi(r.Form.Get("juz_hours"));h,he:=strconv.Atoi(r.Form.Get("hizb_hours"));p,pe:=strconv.Atoi(r.Form.Get("page_hours"))
+			if je!=nil||he!=nil||pe!=nil||j<1||j>720||h<1||h>720||p<1||p>720{http.Error(w,"Invalid deadlines",400);return}
+			_,e=tx.Exec("INSERT INTO group_deadlines(group_id,juz_hours,hizb_hours,page_hours) VALUES(?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET juz_hours=excluded.juz_hours,hizb_hours=excluded.hizb_hours,page_hours=excluded.page_hours",id,j,h,p)
 		case "report":
 			// Refresh the existing dashboard instead of posting another report.
 			_,e=tx.Exec("INSERT INTO group_bot_state(group_id) VALUES(?) ON CONFLICT(group_id) DO UPDATE SET pinned=0",id)
@@ -824,6 +857,7 @@ func main() {
 	mux.HandleFunc("POST /{$}", s.admin)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go s.deadlineLoop(ctx)
 	h := &http.Server{Addr: ":" + env("PORT", "8080"), Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		<-ctx.Done()

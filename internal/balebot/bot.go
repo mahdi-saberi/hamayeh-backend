@@ -72,6 +72,8 @@ type Option struct {
 type Entry struct {
 	ID, Cycle, Number, Start, End int
 	Name, Kind, Status, Label     string
+	ExpiresAt int64
+	Extended bool
 }
 type Response struct {
 	Announcement string
@@ -81,12 +83,14 @@ type Response struct {
 	Options []Option
 	Entries []Entry
 	UndoID int
+	ExpiresAt int64
+	Extended bool
 	ReaderID int
 	ReaderPages []readerPage
 }
 type Outbox struct {
 	ID             int
-	Group, Message, DeleteMessageID string
+	Group, Message, DeleteMessageID, PrivateUser string
 }
 type Button struct {
 	Text string `json:"text"`
@@ -389,7 +393,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 		q.ID,e=strconv.Atoi(parts[1]);if e!=nil||q.ID<=0{return nil}
 		offset,e=strconv.Atoi(parts[2]);if e!=nil||offset<0{return nil}
 		q.Action="reader"
-	case "read", "cancel","undo_preview","undo":
+	case "read", "cancel","undo_preview","undo","extend":
 		if len(parts) != 2 {
 			return nil
 		}
@@ -435,6 +439,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	if q.Action == "reserve" {
 		text = strings.Replace(text, "✅ رزرو شد: ", "✅ سهم قرائت شما ثبت شد\n\n", 1)
 	}
+	if q.Action=="extend" && res.ExpiresAt>0 {text+="\n"+deadlineText(res.ExpiresAt)+"\n"+deadlinePolicy(res.Extended);buttons=[][]Button{{{"رزروهای من","mine"}},{{"منوی اصلی","menu"}}}}
 	if q.Action=="undo_preview" && res.UndoID>0 {
        buttons=[][]Button{{{"بله، آزاد شود",fmt.Sprintf("undo:%d",res.UndoID)}},{{"انصراف","mine"}}}
     }
@@ -451,12 +456,15 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 			if v.Status=="read" {read+=v.End-v.Start}
 			if v.Status == "reserved" {
 				text += fa(fmt.Sprintf("\n\n📖 %s\n%d آیه", v.Label, v.End-v.Start))
+				if v.ExpiresAt>0{text+="\n"+deadlineText(v.ExpiresAt)}
+				if v.Extended{text+=" | تمدید شده"}else if v.ExpiresAt>0{buttons=append(buttons,[]Button{{fa(fmt.Sprintf("⏳ تمدید %s %d",labels[v.Kind],v.Number)),fmt.Sprintf("extend:%d",v.ID)}})}
 				buttons = append(buttons, []Button{{fa(fmt.Sprintf("📖 مطالعه: %s %d",labels[v.Kind],v.Number)),fmt.Sprintf("study:%d:0",v.ID)}})
 				buttons = append(buttons, []Button{{fa(fmt.Sprintf("✅ خواندم: %s %d", labels[v.Kind], v.Number)), fmt.Sprintf("read:%d", v.ID)}, {"لغو رزرو", fmt.Sprintf("cancel:%d", v.ID)}})
 			}
 		}
 		if len(buttons) == 0 {text += "\nرزرو فعال ندارید."}
         if read>0 {buttons=append(buttons,[]Button{{"↩️ اصلاح تلاوت ثبت‌شده","undo_list:0"}})}
+		for _,v:=range res.Entries{if v.Status=="reserved"&&v.ExpiresAt>0{text+="\n\nاگر تا پایان مهلت تلاوت را ثبت نکنید و مهلت را تمدید نکنید، محدوده خودکار آزاد می‌شود. هر رزرو فقط یک بار قابل تمدید است.";break}}
 		text+=fa(fmt.Sprintf("\n\nآیات تلاوت‌شده شما در این ختم: %d",read))
 		buttons = append(buttons, []Button{{"منوی اصلی", "menu"}})
 	}
@@ -489,6 +497,8 @@ func (b *Bot) outbox(ctx context.Context) {
 		// Discard queued legacy reports; the persistent dashboard supersedes them.
 		if m.DeleteMessageID!="" {
 			if n,err:=strconv.ParseInt(m.DeleteMessageID,10,64);err!=nil||n<=0{log.Print("invalid dashboard cleanup job");continue}else{e=b.call(ctx,"deleteMessage",map[string]any{"chat_id":m.Group,"message_id":n},nil)}
+		} else if m.PrivateUser!="" {
+			e=b.send(ctx,m.PrivateUser,fa(m.Message),nil)
 		} else if !strings.HasPrefix(m.Message,"گزارش روزانه") && !strings.HasPrefix(m.Message,"📖 هم‌تلاوت | ختم") && !strings.HasPrefix(m.Message,"📖 گزارش ختم شماره") {
 			e=b.send(ctx,m.Group,fa(m.Message),nil)
 		}
