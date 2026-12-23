@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+ "database/sql"
+ "errors"
 	"net/http"
 	"strconv"
 )
@@ -56,6 +58,13 @@ func (s *server) saveDashboard(w http.ResponseWriter,r *http.Request) {
 	tx,err:=s.db.Begin()
 	if err!=nil{http.Error(w,"Database error",500);return}
 	defer tx.Rollback()
+	var groupID string
+	if err=tx.QueryRow("SELECT id FROM groups WHERE id=?",d.Group).Scan(&groupID);errors.Is(err,sql.ErrNoRows){
+		// Handle a dashboard photo sent just as its group was deleted.
+		if err=queueDashboardCleanup(tx,d.Group,d.MessageID,d.OldMessageID);err==nil{err=tx.Commit()}
+		if err!=nil{http.Error(w,"Database error",500);return}
+		http.Error(w,"Group removed",410);return
+	}else if err!=nil{http.Error(w,"Database error",500);return}
 	_,err=tx.Exec("INSERT INTO group_bot_state(group_id,message_id,digest,pinned) VALUES(?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=excluded.message_id,digest=excluded.digest,pinned=excluded.pinned",d.Group,d.MessageID,d.Digest,d.Pinned)
 	if err==nil {_,err=tx.Exec("INSERT INTO group_dashboard_media(group_id,art_key,old_message_id) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET art_key=excluded.art_key,old_message_id=excluded.old_message_id",d.Group,d.ArtKey,d.OldMessageID)}
 	if err==nil {err=tx.Commit()}
