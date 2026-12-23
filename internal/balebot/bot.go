@@ -83,7 +83,7 @@ type Response struct {
 }
 type Outbox struct {
 	ID             int
-	Group, Message string
+	Group, Message, DeleteMessageID string
 }
 type Button struct {
 	Text string `json:"text"`
@@ -453,7 +453,9 @@ func (b *Bot) outbox(ctx context.Context) {
 	for _, m := range msgs {
 		var e error
 		// Discard queued legacy reports; the persistent dashboard supersedes them.
-		if !strings.HasPrefix(m.Message,"گزارش روزانه") && !strings.HasPrefix(m.Message,"📖 هم‌تلاوت | ختم") && !strings.HasPrefix(m.Message,"📖 گزارش ختم شماره") {
+		if m.DeleteMessageID!="" {
+			if n,err:=strconv.ParseInt(m.DeleteMessageID,10,64);err!=nil||n<=0{log.Print("invalid dashboard cleanup job");continue}else{e=b.call(ctx,"deleteMessage",map[string]any{"chat_id":m.Group,"message_id":n},nil)}
+		} else if !strings.HasPrefix(m.Message,"گزارش روزانه") && !strings.HasPrefix(m.Message,"📖 هم‌تلاوت | ختم") && !strings.HasPrefix(m.Message,"📖 گزارش ختم شماره") {
 			e=b.send(ctx,m.Group,fa(m.Message),nil)
 		}
 		if e != nil {

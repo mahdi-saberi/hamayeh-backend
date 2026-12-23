@@ -82,6 +82,7 @@ type pageData struct {
 	Report  response
 	History []response
 	CSRF    string
+	Deleted bool
 }
 
 const schema = `
@@ -92,6 +93,7 @@ CREATE INDEX IF NOT EXISTS claims_cycle ON claims(group_id,cycle,status,start,en
 CREATE INDEX IF NOT EXISTS claims_user ON claims(group_id,user_id,status);
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,result TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS outbox_delete(id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,message_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_bot_state(
  group_id TEXT PRIMARY KEY REFERENCES groups(id), message_id TEXT NOT NULL DEFAULT '',
  digest TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
@@ -499,9 +501,9 @@ func (s *server) outbox(w http.ResponseWriter, r *http.Request) {
 	}
 	type msg struct {
 		ID             int
-		Group, Message string
+		Group, Message, DeleteMessageID string
 	}
-	rows, e := s.db.Query("SELECT id,group_id,message FROM outbox ORDER BY id LIMIT 20")
+	rows, e := s.db.Query("SELECT o.id,o.group_id,o.message,COALESCE(d.message_id,'') FROM outbox o LEFT JOIN outbox_delete d ON d.id=o.id ORDER BY o.id LIMIT 20")
 	if e != nil {
 		http.Error(w, "Database error", 500)
 		return
@@ -510,7 +512,7 @@ func (s *server) outbox(w http.ResponseWriter, r *http.Request) {
 	out := []msg{}
 	for rows.Next() {
 		var m msg
-		if e = rows.Scan(&m.ID, &m.Group, &m.Message); e != nil {
+		if e = rows.Scan(&m.ID, &m.Group, &m.Message, &m.DeleteMessageID); e != nil {
 			http.Error(w, "Database error", 500)
 			return
 		}
@@ -552,6 +554,42 @@ func (s *server) groups() ([]group, error) {
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+// Delete only the selected group's data in one transaction. Keep durable cleanup jobs
+// for bot-authored dashboard messages, independent of the group's lifetime.
+func deleteGroup(tx *sql.Tx,id string) error {
+ var found string
+ if err:=tx.QueryRow("SELECT id FROM groups WHERE id=?",id).Scan(&found);err!=nil{return err}
+ var current,old string
+ if err:=tx.QueryRow("SELECT COALESCE(s.message_id,''),COALESCE(m.old_message_id,'') FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id LEFT JOIN group_dashboard_media m ON m.group_id=g.id WHERE g.id=?",id).Scan(&current,&old);err!=nil{return err}
+ for _,stmt:=range []string{
+  "DELETE FROM outbox WHERE group_id=? AND id NOT IN (SELECT id FROM outbox_delete)",
+  "DELETE FROM events WHERE substr(id,1,length(?)+1)=?||':'",
+  "DELETE FROM claims WHERE group_id=?",
+  "DELETE FROM cycles WHERE group_id=?",
+  "DELETE FROM group_dashboard_media WHERE group_id=?",
+  "DELETE FROM group_bot_state WHERE group_id=?",
+  "DELETE FROM groups WHERE id=?",
+ } {
+  args:=[]any{id}
+  if strings.HasPrefix(stmt,"DELETE FROM events"){args=append(args,id)}
+  if _,err:=tx.Exec(stmt,args...);err!=nil{return err}
+ }
+ return queueDashboardCleanup(tx,id,current,old)
+}
+func queueDashboardCleanup(tx *sql.Tx,id string,mids ...string) error {
+ for _,mid:=range mids {
+  n,err:=strconv.ParseInt(mid,10,64)
+  if err!=nil||n<=0{continue}
+  var count int
+  if err=tx.QueryRow("SELECT count(*) FROM outbox o JOIN outbox_delete d ON d.id=o.id WHERE o.group_id=? AND d.message_id=?",id,mid).Scan(&count);err!=nil{return err}
+  if count>0{continue}
+  res,err:=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,'')",id)
+  if err!=nil{return err}
+  job,err:=res.LastInsertId();if err!=nil{return err}
+  if _,err=tx.Exec("INSERT INTO outbox_delete(id,message_id) VALUES(?,?)",job,mid);err!=nil{return err}
+ }
+ return nil
 }
 func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 	u, p, ok := r.BasicAuth()
@@ -610,6 +648,13 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			// Only use if the previous dashboard was manually deleted.
 			_,e=tx.Exec("UPDATE group_bot_state SET message_id='',digest='',pinned=0 WHERE group_id=?",id)
 			if e==nil {_,e=tx.Exec("DELETE FROM group_dashboard_media WHERE group_id=?",id)}
+		case "delete_group":
+			if r.Form.Get("confirm_group") != id {
+				http.Error(w, "شناسه تأیید با شناسه گروه یکسان نیست.", 400)
+				return
+			}
+			e = deleteGroup(tx,id)
+			if errors.Is(e,sql.ErrNoRows) {http.Error(w,"گروه یافت نشد.",404);return}
 		case "cancel":
 			var claim int
 			claim, e = strconv.Atoi(r.Form.Get("claim"))
@@ -629,6 +674,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Database error", 500)
 			return
 		}
+		if r.Form.Get("action")=="delete_group" {http.Redirect(w,r,"/?deleted=1",303);return}
 		http.Redirect(w, r, "/?group="+id, 303)
 		return
 	}
@@ -637,7 +683,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Database error", 500)
 		return
 	}
-	d := pageData{Groups: groups, CSRF: csrf}
+	d := pageData{Groups: groups, CSRF: csrf, Deleted: r.URL.Query().Get("deleted")=="1"}
 	id := r.URL.Query().Get("group")
 	if id == "" && len(groups) > 0 {
 		id = groups[0].ID

@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+ "crypto/sha256"
+ "net/url"
 	"encoding/json"
 	"html/template"
 	"net/http/httptest"
@@ -232,4 +234,41 @@ func TestReaderRanges(t *testing.T) {
  w=httptest.NewRecorder()
  readerWeb(w,httptest.NewRequest("GET","/read?page=1&start=0&end=8",nil))
  if w.Code!=400{t.Fatalf("invalid range accepted: %d",w.Code)}
+}
+
+func TestDeleteGroupAdmin(t *testing.T) {
+ s:=fixture(t)
+ s.botKey="key-123456789012345678901234"
+ s.adminPassword="password-123456"
+ for _,g:=range []string{"-1","-2"}{
+  act(t,s,request{Action:"reserve",Group:g,Kind:"page",Number:1,Cycle:1,ID:0,Event:"reserve"})
+  if _,err:=s.db.Exec("INSERT INTO group_bot_state(group_id,message_id) VALUES(?,'83')",g);err!=nil{t.Fatal(err)}
+  if _,err:=s.db.Exec("INSERT INTO group_dashboard_media(group_id,old_message_id) VALUES(?,'82')",g);err!=nil{t.Fatal(err)}
+ }
+ if _,err:=s.db.Exec("INSERT INTO events(id,result) VALUES('-10:reserve','{}')");err!=nil{t.Fatal(err)}
+ csrf:=fmt.Sprintf("%x",sha256.Sum256([]byte("csrf:"+s.botKey+":"+s.adminPassword)))
+ post:=func(confirm,token string)*httptest.ResponseRecorder{
+  v:=url.Values{"action":{"delete_group"},"group":{"-1"},"confirm_group":{confirm},"csrf":{token}}
+  r:=httptest.NewRequest("POST","/",strings.NewReader(v.Encode()))
+  r.Header.Set("Content-Type","application/x-www-form-urlencoded")
+  r.SetBasicAuth("admin",s.adminPassword)
+  w:=httptest.NewRecorder();s.admin(w,r);return w
+ }
+ if w:=post("-1","wrong");w.Code!=403{t.Fatalf("csrf accepted %d",w.Code)}
+ if w:=post("-2",csrf);w.Code!=400{t.Fatalf("wrong confirmation accepted %d",w.Code)}
+ if w:=post("-1",csrf);w.Code!=303||w.Header().Get("Location")!="/?deleted=1"{t.Fatalf("delete failed: %d %s",w.Code,w.Body.String())}
+ for _,table:=range []string{"groups","cycles","claims","group_bot_state","group_dashboard_media"}{
+  column:="group_id";if table=="groups"{column="id"}
+  for _,g:=range []string{"-1","-2"}{
+   var n int
+   if err:=s.db.QueryRow("SELECT count(*) FROM "+table+" WHERE "+column+"=?",g).Scan(&n);err!=nil{t.Fatal(err)}
+   expected:=0;if g=="-2"{expected=1};if n!=expected{t.Fatalf("%s %s count=%d",table,g,n)}
+  }
+ }
+ var n int
+ if err:=s.db.QueryRow("SELECT count(*) FROM events").Scan(&n);err!=nil||n!=2{t.Fatalf("events=%d %v",n,err)}
+ if err:=s.db.QueryRow("SELECT count(*) FROM outbox o JOIN outbox_delete d ON d.id=o.id WHERE o.group_id='-1'").Scan(&n);err!=nil||n!=2{t.Fatalf("cleanup=%d %v",n,err)}
+ if err:=s.db.QueryRow("SELECT count(*) FROM outbox WHERE group_id='-1' AND message!=''").Scan(&n);err!=nil||n!=0{t.Fatalf("stale announcements=%d %v",n,err)}
+ if r:=act(t,s,request{Action:"status",Group:"-1"});r.Cycle!=0{t.Fatal("deleted group still active")}
+ if w:=post("-1",csrf);w.Code!=404{t.Fatalf("repeat delete=%d",w.Code)}
 }

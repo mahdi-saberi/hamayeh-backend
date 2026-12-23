@@ -190,3 +190,23 @@ func TestDashboardSingleMessage(t *testing.T) {
  if err:=b.syncDashboardAt(context.Background(),d,now.Add(5*time.Hour));err!=nil{t.Fatal(err)}
  if creates!=2||pins!=2||deletes!=2||stored.MessageID!="84"||stored.ArtKey!="welcome"||stored.OldMessageID!=""{t.Fatalf("bad rotation %+v",stored)}
 }
+
+func TestOutboxDashboardDeletion(t *testing.T) {
+ deleted,acked:=0,0
+ api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+  switch r.URL.Path {
+  case "/api/outbox":w.Write([]byte(`[{"ID":9,"Group":"456","Message":"","DeleteMessageID":"83"}]`))
+  case "/deleteMessage":
+   var q map[string]any
+   if err:=json.NewDecoder(r.Body).Decode(&q);err!=nil{t.Error(err)}
+   if q["chat_id"]!="456"||q["message_id"]!=float64(83){t.Errorf("bad delete %+v",q)}
+   deleted++;w.Write([]byte(`{"ok":true}`))
+  case "/api/ack":acked++;w.WriteHeader(204)
+  default:t.Errorf("unexpected request %s",r.URL.Path);w.WriteHeader(400)
+  }
+ }))
+ defer api.Close()
+ b:=&Bot{base:api.URL,api:api.URL,client:api.Client()}
+ b.outbox(context.Background())
+ if deleted!=1||acked!=1{t.Fatalf("deleted=%d acked=%d",deleted,acked)}
+}
