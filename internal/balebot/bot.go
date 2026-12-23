@@ -120,15 +120,13 @@ func (b *Bot) call(ctx context.Context, method string, body any, result any) err
 		Result      json.RawMessage
 		Description string
 	}
-	if res.StatusCode != 200 {
-		return fmt.Errorf("Bale %s HTTP %d", method, res.StatusCode)
-	}
 	if e = json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&v); e != nil {
+		if res.StatusCode!=200 { return fmt.Errorf("Bale %s HTTP %d",method,res.StatusCode) }
 		return e
 	}
-	if !v.OK {
-		return fmt.Errorf("Bale %s rejected request", method)
-	}
+	if method=="editMessageText" && strings.Contains(strings.ToLower(v.Description),"not modified") {return nil}
+	if res.StatusCode!=200 {return fmt.Errorf("Bale %s HTTP %d",method,res.StatusCode)}
+	if !v.OK {return fmt.Errorf("Bale %s rejected request",method)}
 	if result != nil {
 		return json.Unmarshal(v.Result, result)
 	}
@@ -206,12 +204,11 @@ func fa(s string) string {
 }
 
 func progress(r Response) string {
-	const total = 6236
-	read := min(total, max(0, r.Read))
-	filled := read*10/total
-	return fa(fmt.Sprintf("ختم شماره %d | %.1f%% خوانده شده\n%s%s\n%d آیه قرائت‌شده · %d آیه در رزرو", r.Cycle, float64(read)*100/total, strings.Repeat("■", filled), strings.Repeat("□", 10-filled), read, r.Reserved))
+	const total=6236
+	read:=min(total,max(0,r.Read))
+	reserved:=min(total-read,max(0,r.Reserved))
+	return fa(fmt.Sprintf("ختم شماره %d | %.1f درصد\n✅ تلاوت‌شده: %d از %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه\nختم‌های کامل: %d",r.Cycle,float64(read)*100/total,read,total,reserved,total-read-reserved,r.Completed))
 }
-
 func welcomeText(r Response, theme occasion) string {
 	return "🌿 به هم‌تلاوت خوش آمدید\n\n" + theme.message + "\n\n" + progress(r) + "\n\nسهم خود را از قرآن انتخاب کنید؛ پس از تلاوت، پایان آن را در «رزروهای من» ثبت کنید."
 }
@@ -288,7 +285,7 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 		chat = u.Callback.Message.Chat
 		user = u.Callback.From
 		data = u.Callback.Data
-		_ = b.call(ctx, "answerCallbackQuery", map[string]string{"callback_query_id": u.Callback.ID}, nil)
+		
 	} else if u.Message != nil {
 		chat = u.Message.Chat
 		user = u.Message.From
@@ -316,20 +313,24 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	if chat.ID == "" || user.ID == "" {
 		return nil
 	}
-	if data == "id" {
-		return b.send(ctx, string(chat.ID), "شناسه گفتگو: " + string(chat.ID), nil)
+	if data=="id" {
+		return b.send(ctx,string(chat.ID),"شناسه گفتگو: "+string(chat.ID),nil)
 	}
-	if chat.Type == "private" {
-		text := "🌿 به هم‌تلاوت خوش آمدید!\nبرای ختم جمعی، بازو را به گروه بله اضافه کنید و /start را در گروه بفرستید."
-		if data == "welcome" {
-			theme := themeFor(time.Now())
-			return b.sendWithArt(ctx,string(chat.ID),theme.message+"\n\n"+text,nil,theme.art)
+	if chat.Type!="private" {
+		if u.Callback!=nil {
+			_ = b.call(ctx,"answerCallbackQuery",map[string]any{"callback_query_id":u.Callback.ID,"text":"برای انتخاب و رزرو، بازوی هم‌تلاوت را در گفتگوی خصوصی باز کنید.","show_alert":true},nil)
 		}
-		return b.send(ctx,string(chat.ID),text,nil)
+		return nil
 	}
-	q := Request{Group: string(chat.ID), User: string(user.ID), Name: strings.TrimSpace(user.First + " " + user.Last), Event: strconv.FormatInt(u.ID, 10)}
+	if u.Callback!=nil { _=b.call(ctx,"answerCallbackQuery",map[string]string{"callback_query_id":u.Callback.ID},nil) }
+	privateChat:=string(chat.ID)
+	group, action, handled, err:=b.resolveGroup(ctx,privateChat,string(user.ID),data)
+	if err!=nil{return err}
+	if handled{return nil}
+	data=action
+	q := Request{Group: group.ID, User: string(user.ID), Name: strings.Join(strings.Fields(user.First + " " + user.Last)," "), Event: strconv.FormatInt(u.ID, 10)}
 	if q.Name == "" {
-		q.Name = "کاربر " + q.User
+		q.Name = "یکی از همراهان"
 	}
 	if utf8.RuneCountInString(q.Name) > 50 {
 		q.Name = string([]rune(q.Name)[:50])
@@ -383,24 +384,16 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	if e := b.backend(ctx, "POST", "/api/action", q, &res); e != nil {
 		return e
 	}
-	if res.Announcement != "" && (q.Action=="reserve" || q.Action=="read" || q.Action=="cancel") {
-		return b.send(ctx,q.Group,fa(res.Announcement),nil)
-	}
 	text, buttons := fa(res.Message), menu()
-	if res.Cycle == 0 {
-		text := "🌿 به هم‌تلاوت خوش آمدید.\nاین گروه هنوز توسط مدیر فعال نشده است.\nبرای دریافت شناسه گروه، /id را ارسال کنید."
-		if data == "welcome" {
-			theme := themeFor(time.Now())
-			return b.sendWithArt(ctx,q.Group,theme.message+"\n\n"+text,nil,theme.art)
-		}
-		return b.send(ctx,q.Group,text,nil)
+	if res.Cycle==0 {
+		return b.send(ctx,privateChat,"این گروه دیگر فعال نیست.",[][]Button{{{"انتخاب گروه","groups"}}})
 	}
-	if data == "welcome" {
-		theme := themeFor(time.Now())
-		return b.sendWithArt(ctx, q.Group, welcomeText(res, theme), menu(), theme.art)
+	if data=="welcome" {
+		theme:=themeFor(time.Now())
+		return b.sendWithArt(ctx,privateChat,group.Title+"\n\n"+welcomeText(res,theme),scopeButtons(group.ID,menu()),theme.art)
 	}
 	if data == "menu" {
-		text = "🌿 هم‌تلاوت\n\n" + progress(res) + "\n\nنوع قرائت را انتخاب کنید."
+		text = "🌿 "+group.Title+"\n\n" + progress(res) + "\n\nنوع قرائت را انتخاب کنید."
 	}
 	if q.Action == "list" {
 		switch parts[0] {
@@ -417,7 +410,10 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	}
 	if q.Action == "mine" {
 		buttons = nil
+		text = "🔖 رزروهای من | "+group.Title
+		read:=0
 		for _, v := range res.Entries {
+			if v.Status=="read" {read+=v.End-v.Start}
 			if v.Status == "reserved" {
 				text += fa(fmt.Sprintf("\n\n📖 %s\n%d آیه", v.Label, v.End-v.Start))
 				buttons = append(buttons, []Button{{fa(fmt.Sprintf("✅ خواندم: %s %d", labels[v.Kind], v.Number)), fmt.Sprintf("read:%d", v.ID)}, {"لغو رزرو", fmt.Sprintf("cancel:%d", v.ID)}})
@@ -426,9 +422,11 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 		if len(buttons) == 0 {
 			text += "\nرزرو فعال ندارید."
 		}
+		text+=fa(fmt.Sprintf("\n\nآیات تلاوت‌شده شما در این ختم: %d",read))
 		buttons = append(buttons, []Button{{"منوی اصلی", "menu"}})
 	}
-	return b.send(ctx, q.Group, text, buttons)
+	if data!="menu" && q.Action!="mine" {text=group.Title+"\n\n"+text}
+	return b.send(ctx,privateChat,text,scopeButtons(group.ID,buttons))
 }
 func (b *Bot) outbox(ctx context.Context) {
 	var msgs []Outbox
@@ -438,12 +436,9 @@ func (b *Bot) outbox(ctx context.Context) {
 	}
 	for _, m := range msgs {
 		var e error
-		theme := themeFor(time.Now())
-		if strings.HasPrefix(m.Message, "گزارش روزانه") {
-			text := theme.message+"\n\n"+fa(m.Message)
-			if theme.art != "welcome" { e=b.sendWithArt(ctx,m.Group,text,nil,theme.art) } else { e=b.send(ctx,m.Group,text,nil) }
-		} else {
-			e = b.send(ctx, m.Group, fa(m.Message), nil)
+		// Discard queued legacy reports; the persistent dashboard supersedes them.
+		if !strings.HasPrefix(m.Message,"گزارش روزانه") && !strings.HasPrefix(m.Message,"📖 هم‌تلاوت | ختم") && !strings.HasPrefix(m.Message,"📖 گزارش ختم شماره") {
+			e=b.send(ctx,m.Group,fa(m.Message),nil)
 		}
 		if e != nil {
 			log.Print(e)
@@ -469,12 +464,16 @@ func Run(ctx context.Context, token, addr, key string) {
 	go func() {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
+		b.syncDashboards(ctx)
+		ticks:=0
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
 				b.outbox(ctx)
+				ticks++
+				if ticks%2==0 {b.syncDashboards(ctx)}
 			}
 		}
 	}()

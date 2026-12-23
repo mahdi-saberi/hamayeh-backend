@@ -68,8 +68,11 @@ type response struct {
 }
 type group struct {
 	ID, Title string
-	Limit     int
-	Daily     bool
+	Limit int
+	Daily bool
+	NotifyReserve, NotifyRead, NotifyCancel bool
+	DashboardID string
+	DashboardPinned bool
 }
 type pageData struct {
 	Groups  []group
@@ -87,6 +90,11 @@ CREATE INDEX IF NOT EXISTS claims_cycle ON claims(group_id,cycle,status,start,en
 CREATE INDEX IF NOT EXISTS claims_user ON claims(group_id,user_id,status);
 CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,result TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS group_bot_state(
+ group_id TEXT PRIMARY KEY REFERENCES groups(id), message_id TEXT NOT NULL DEFAULT '',
+ digest TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
+ notify_reserve INTEGER NOT NULL DEFAULT 1, notify_read INTEGER NOT NULL DEFAULT 1, notify_cancel INTEGER NOT NULL DEFAULT 0
+);
 CREATE TRIGGER IF NOT EXISTS no_overlap BEFORE INSERT ON claims WHEN NEW.status IN ('reserved','read') AND EXISTS(SELECT 1 FROM claims WHERE group_id=NEW.group_id AND cycle=NEW.cycle AND status IN ('reserved','read') AND start<NEW.end AND end>NEW.start) BEGIN SELECT RAISE(ABORT,'overlap'); END;
 `
 
@@ -236,10 +244,13 @@ func report(tx *sql.Tx, g string, c int) (response, error) {
 }
 func reportText(r response) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "📖 هم‌تلاوت | ختم %d\nپیشرفت: %.1f%% (%d از %d آیه)\nرزرو: %d آیه | آزاد: %d آیه\nختم‌های کامل: %d\n", r.Cycle, float64(r.Read)*100/total, r.Read, total, r.Reserved, total-r.Read-r.Reserved, r.Completed)
-	for _, p := range r.People {
-		fmt.Fprintf(&b, "• %s: %d جزء، %d حزب، %d نوبت صفحه؛ %d آیه\n", p.Name, p.Juz, p.Hizb, p.Page, p.Verses)
-	}
+	fmt.Fprintf(&b, "📖 گزارش ختم شماره %d\n\nپیشرفت کل: %.1f درصد\n✅ تلاوت‌شده: %d از %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه\nختم‌های کامل: %d\n", r.Cycle, float64(r.Read)*100/total, r.Read, total, r.Reserved, total-r.Read-r.Reserved, r.Completed)
+	if len(r.People)>0 {
+		b.WriteString("\nمشارکت‌کنندگان به ترتیب آیات قرائت‌شده:\n")
+		for i,p:=range r.People {
+			fmt.Fprintf(&b,"%d. %s — %d آیه\n   %d جزء، %d حزب، %d نوبت صفحه\n",i+1,p.Name,p.Verses,p.Juz,p.Hizb,p.Page)
+		}
+	} else { b.WriteString("\nهنوز قرائتی ثبت نشده است.") }
 	return b.String()
 }
 func available(k string, entries []entry) []option {
@@ -294,6 +305,7 @@ func (s *server) action(q request) (response, error) {
 	}
 	defer tx.Rollback()
 	r := response{}
+	completionNotice := ""
 	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel"
 	if mut && q.Event != "" {
 		var cached string
@@ -407,9 +419,7 @@ func (s *server) action(q request) (response, error) {
 			if _, e = tx.Exec("INSERT INTO cycles(group_id,number) VALUES(?,?)", q.Group, c+1); e != nil {
 				return r, e
 			}
-			if _, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", q.Group, "🌙 ختم کامل شد!\n"+reportText(summary)+"\nدوره جدید آغاز شد."); e != nil {
-				return r, e
-			}
+			completionNotice = fmt.Sprintf("🌿 ختم شماره %d کامل شد!\nخداوند تلاوت همه همراهان را قبول کند.\nختم شماره %d آغاز شد.",c,c+1)
 			r.Message += "\nختم کامل شد؛ دور بعدی آغاز شد."
 		}
 	default:
@@ -417,6 +427,16 @@ func (s *server) action(q request) (response, error) {
 	}
 	if e != nil {
 		return r, e
+	}
+	if r.Announcement!="" {
+		var reserve,read,cancel bool
+		if e=tx.QueryRow("SELECT COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",q.Group).Scan(&reserve,&read,&cancel);e!=nil{return r,e}
+		if (q.Action=="reserve"&&reserve)||(q.Action=="read"&&read)||(q.Action=="cancel"&&cancel) {
+			if _,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",q.Group,r.Announcement);e!=nil{return r,e}
+		}
+	}
+	if completionNotice!="" {
+		if _,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",q.Group,completionNotice);e!=nil{return r,e}
 	}
 	if mut && q.Event != "" {
 		raw, err := json.Marshal(r)
@@ -502,7 +522,7 @@ func (s *server) ack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s *server) groups() ([]group, error) {
-	rows, e := s.db.Query("SELECT id,title,max_active,daily FROM groups ORDER BY title")
+	rows, e := s.db.Query("SELECT g.id,g.title,g.max_active,g.daily,COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0),COALESCE(s.message_id,''),COALESCE(s.pinned,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id ORDER BY g.title")
 	if e != nil {
 		return nil, e
 	}
@@ -510,7 +530,7 @@ func (s *server) groups() ([]group, error) {
 	out := []group{}
 	for rows.Next() {
 		var g group
-		if e = rows.Scan(&g.ID, &g.Title, &g.Limit, &g.Daily); e != nil {
+		if e = rows.Scan(&g.ID, &g.Title, &g.Limit, &g.Daily,&g.NotifyReserve,&g.NotifyRead,&g.NotifyCancel,&g.DashboardID,&g.DashboardPinned); e != nil {
 			return nil, e
 		}
 		out = append(out, g)
@@ -564,16 +584,15 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			if e == nil {
 				_, e = tx.Exec("INSERT OR IGNORE INTO cycles(group_id,number) VALUES(?,1)", id)
 			}
-		case "report":
-			var c int
-			c, e = current(tx, id)
-			if e == nil {
-				var rep response
-				rep, e = report(tx, id, c)
-				if e == nil {
-					_, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", id, reportText(rep))
-				}
+			if e==nil {
+				_,e=tx.Exec("INSERT INTO group_bot_state(group_id,notify_reserve,notify_read,notify_cancel) VALUES(?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET notify_reserve=excluded.notify_reserve,notify_read=excluded.notify_read,notify_cancel=excluded.notify_cancel",id,r.Form.Get("notify_reserve")=="on",r.Form.Get("notify_read")=="on",r.Form.Get("notify_cancel")=="on")
 			}
+		case "report":
+			// Refresh the existing dashboard instead of posting another report.
+			_,e=tx.Exec("INSERT INTO group_bot_state(group_id) VALUES(?) ON CONFLICT(group_id) DO UPDATE SET pinned=0",id)
+		case "reset_dashboard":
+			// Only use if the previous dashboard was manually deleted.
+			_,e=tx.Exec("UPDATE group_bot_state SET message_id='',digest='',pinned=0 WHERE group_id=?",id)
 		case "cancel":
 			var claim int
 			claim, e = strconv.Atoi(r.Form.Get("claim"))
@@ -665,57 +684,6 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 		log.Print(e)
 	}
 }
-func (s *server) daily(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			now := time.Now().In(time.FixedZone("Tehran", 12600))
-			if now.Hour() != 21 {
-				continue
-			}
-			gs, e := s.groups()
-			if e != nil {
-				continue
-			}
-			for _, g := range gs {
-				if !g.Daily {
-					continue
-				}
-				func() {
-					tx, e := s.db.Begin()
-					if e != nil {
-						return
-					}
-					defer tx.Rollback()
-					day := now.Format("2006-01-02")
-					res, e := tx.Exec("UPDATE groups SET last_daily=? WHERE id=? AND last_daily!=?", day, g.ID, day)
-					if e != nil {
-						return
-					}
-					n, e := res.RowsAffected()
-					if e != nil || n == 0 {
-						return
-					}
-					c, e := current(tx, g.ID)
-					if e != nil {
-						return
-					}
-					rep, e := report(tx, g.ID, c)
-					if e != nil {
-						return
-					}
-					if _, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", g.ID, "گزارش روزانه\n"+reportText(rep)); e == nil {
-						tx.Commit()
-					}
-				}()
-			}
-		}
-	}
-}
 func main() {
 	key, pwd := os.Getenv("BOT_API_KEY"), os.Getenv("ADMIN_PASSWORD")
 	if len(key) < 24 || len(pwd) < 12 {
@@ -738,12 +706,14 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/action", s.api)
 	mux.HandleFunc("GET /api/outbox", s.outbox)
+	mux.HandleFunc("GET /api/groups", s.botGroups)
+	mux.HandleFunc("GET /api/dashboards", s.botDashboards)
+	mux.HandleFunc("POST /api/dashboard", s.saveDashboard)
 	mux.HandleFunc("POST /api/ack", s.ack)
 	mux.HandleFunc("GET /{$}", s.admin)
 	mux.HandleFunc("POST /{$}", s.admin)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	go s.daily(ctx)
 	h := &http.Server{Addr: ":" + env("PORT", "8080"), Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		<-ctx.Done()
