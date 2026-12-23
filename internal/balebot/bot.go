@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -44,6 +45,7 @@ type Chat struct {
 	Type string
 }
 type Message struct {
+	MessageID ID `json:"message_id"`
 	Chat Chat
 	From User
 	Text string
@@ -93,6 +95,8 @@ type Button struct {
 type Bot struct {
 	base, api, key string
 	client         *http.Client
+	flowMu sync.Mutex
+	flows map[string]privateMessages
 }
 
 var labels = map[string]string{"juz": "جزء", "hizb": "حزب", "page": "صفحه"}
@@ -131,6 +135,11 @@ func (b *Bot) call(ctx context.Context, method string, body any, result any) err
 	if method=="deleteMessage" && (strings.Contains(strings.ToLower(v.Description),"message to delete not found") || strings.Contains(strings.ToLower(v.Description),"message not found")) {return nil}
 	if res.StatusCode!=200 {return fmt.Errorf("Bale %s HTTP %d",method,res.StatusCode)}
 	if !v.OK {return fmt.Errorf("Bale %s rejected request",method)}
+	if method=="sendMessage"||method=="sendPhoto"||method=="sendAudio" {
+		var m struct{MessageID ID `json:"message_id"`}
+		_ = json.Unmarshal(v.Result,&m)
+		notePrivateSend(ctx,m.MessageID)
+	}
 	if result != nil {
 		return json.Unmarshal(v.Result, result)
 	}
@@ -281,7 +290,7 @@ func preview(resp Response, q Request) (string, [][]Button) {
 	text,buttons := options(resp,q.Kind,0)
 	return "این محدوده دیگر در دسترس نیست یا دوره تغییر کرده است.\n\n"+text,buttons
 }
-func (b *Bot) handle(ctx context.Context, u Update) error {
+func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	var chat Chat
 	var user User
 	var data string
@@ -494,7 +503,7 @@ func (b *Bot) outbox(ctx context.Context) {
 }
 // Run polls Bale until ctx is cancelled. The backend remains independently available.
 func Run(ctx context.Context, token, addr, key string) {
-	b := &Bot{strings.TrimRight(env("BALE_API_BASE", "https://tapi.bale.ai"), "/") + "/bot" + token, strings.TrimRight(addr, "/"), key, &http.Client{Timeout: 45 * time.Second}}
+	b := &Bot{base:strings.TrimRight(env("BALE_API_BASE", "https://tapi.bale.ai"), "/") + "/bot" + token, api:strings.TrimRight(addr, "/"), key:key, client:&http.Client{Timeout: 45 * time.Second}}
 	var offset int64
 	log.Print("Bale bot: starting long polling")
 	// Long polling requires no existing webhook. Disable it explicitly only when requested.
