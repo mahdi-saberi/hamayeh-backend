@@ -148,3 +148,34 @@ func TestAdminAndAPI(t *testing.T) {
 		t.Fatalf("API failed: %d %s", apiRes.Code, apiRes.Body.String())
 	}
 }
+
+func TestSurahDisplayLabels(t *testing.T) {
+	cases := []struct {
+		kind string
+		n int
+		want string
+	}{
+		{"page", 1, "صفحه 1 (فاتحه، آیات 1 تا 7)"},
+		{"page", 2, "صفحه 2 (بقره، آیات 1 تا 5)"},
+		{"juz", 9, "جزء 9 (اعراف، آیه 88 تا انفال، آیه 40)"},
+		{"juz", 14, "جزء 14 (حجر، آیه 1 تا نحل، آیه 128)"},
+	}
+	for _, c := range cases {
+		b := boundaries[c.kind]
+		if got := label(c.kind, c.n, b[c.n-1], b[c.n]); got != c.want {
+			t.Errorf("label = %q; want %q", got, c.want)
+		}
+	}
+	for i, n := range surahNames {
+		got, verse := reference(boundaries["sura"][i])
+		if n == "" || got != n || verse != 1 {
+			t.Errorf("invalid surah mapping at %d: %s %d", i+1, got, verse)
+		}
+	}
+	if got := label("page", 1, 0, 1); got != "صفحه 1 (فاتحه، آیه 1)" {
+		t.Errorf("single verse: %s", got)
+	}
+	if name, verse := reference(total-1); name != "ناس" || verse != 6 {
+		t.Errorf("last verse: %s %d", name, verse)
+	}
+}

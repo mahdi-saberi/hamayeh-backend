@@ -112,13 +112,44 @@ func env(k, v string) string {
 	return v
 }
 func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
-func reference(i int) string {
+// Surah names in canonical mushaf order; Persian spelling for the UI.
+var surahNames = [114]string{
+	"فاتحه", "بقره", "آل عمران", "نساء", "مائده", "انعام",
+	"اعراف", "انفال", "توبه", "یونس", "هود", "یوسف",
+	"رعد", "ابراهیم", "حجر", "نحل", "اسراء", "کهف",
+	"مریم", "طه", "انبیاء", "حج", "مؤمنون", "نور",
+	"فرقان", "شعراء", "نمل", "قصص", "عنکبوت", "روم",
+	"لقمان", "سجده", "احزاب", "سبأ", "فاطر", "یس",
+	"صافات", "ص", "زمر", "غافر", "فصلت", "شوری",
+	"زخرف", "دخان", "جاثیه", "احقاف", "محمد", "فتح",
+	"حجرات", "ق", "ذاریات", "طور", "نجم", "قمر",
+	"رحمن", "واقعه", "حدید", "مجادله", "حشر", "ممتحنه",
+	"صف", "جمعه", "منافقون", "تغابن", "طلاق", "تحریم",
+	"ملک", "قلم", "حاقه", "معارج", "نوح", "جن",
+	"مزمل", "مدثر", "قیامت", "انسان", "مرسلات", "نبأ",
+	"نازعات", "عبس", "تکویر", "انفطار", "مطففین", "انشقاق",
+	"بروج", "طارق", "اعلی", "غاشیه", "فجر", "بلد",
+	"شمس", "لیل", "ضحی", "شرح", "تین", "علق",
+	"قدر", "بینه", "زلزال", "عادیات", "قارعه", "تکاثر",
+	"عصر", "همزه", "فیل", "قریش", "ماعون", "کوثر",
+	"کافرون", "نصر", "مسد", "اخلاص", "فلق", "ناس",
+}
+
+func reference(i int) (string, int) {
 	b := boundaries["sura"]
 	s := sort.Search(len(b), func(j int) bool { return b[j] > i }) - 1
-	return fmt.Sprintf("%d:%d", s+1, i-b[s]+1)
+	return surahNames[s], i-b[s]+1
 }
 func label(k string, n, a, b int) string {
-	return fmt.Sprintf("%s %d (سوره:آیه %s تا %s)", labels[k], n, reference(a), reference(b-1))
+	first, start := reference(a)
+	last, end := reference(b-1)
+	if first == last {
+		if start == end {
+			return fmt.Sprintf("%s %d (%s، آیه %d)", labels[k], n, first, start)
+		}
+		return fmt.Sprintf("%s %d (%s، آیات %d تا %d)", labels[k], n, first, start, end)
+	}
+	return fmt.Sprintf("%s %d (%s، آیه %d تا %s، آیه %d)", labels[k], n, first, start, last, end)
 }
 func openDB(path string) (*sql.DB, error) {
 	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
