@@ -32,6 +32,9 @@ var quranJSON []byte
 //go:embed admin.html
 var adminHTML string
 
+//go:embed internal/balebot/art/heritage_morning.jpg
+var adminHeaderJPEG []byte
+
 const total = 6236
 
 var boundaries map[string][]int
@@ -853,7 +856,12 @@ func main() {
 	mux.HandleFunc("GET /api/dashboards", s.botDashboards)
 	mux.HandleFunc("POST /api/dashboard", s.saveDashboard)
 	mux.HandleFunc("POST /api/ack", s.ack)
-	mux.HandleFunc("GET /{$}", s.admin)
+	mux.HandleFunc("GET /admin-header.jpg",func(w http.ResponseWriter,r *http.Request){
+  w.Header().Set("Content-Type","image/jpeg")
+  w.Header().Set("Cache-Control","public, max-age=86400")
+  _,_=w.Write(adminHeaderJPEG)
+ })
+ mux.HandleFunc("GET /{$}", s.admin)
 	mux.HandleFunc("POST /{$}", s.admin)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
