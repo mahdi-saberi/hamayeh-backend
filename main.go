@@ -1,0 +1,711 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+//go:embed quran.json
+var quranJSON []byte
+
+//go:embed admin.html
+var adminHTML string
+
+const total = 6236
+
+var boundaries map[string][]int
+var labels = map[string]string{"juz": "جزء", "hizb": "حزب", "page": "صفحه"}
+
+type server struct {
+	db                    *sql.DB
+	botKey, adminPassword string
+	ui                    *template.Template
+}
+type request struct {
+	Action, Group, User, Name, Kind, Event string
+	Number, Cycle, ID                      int
+}
+type option struct {
+	Number, Start, End int
+	Label              string
+}
+type entry struct {
+	ID, Cycle, Number, Start, End int
+	Name, Kind, Status, Label     string
+}
+type person struct {
+	Name                    string
+	Juz, Hizb, Page, Verses int
+}
+type response struct {
+	Message                          string
+	Cycle, Read, Reserved, Completed int
+	Options                          []option
+	Entries                          []entry
+	People                           []person
+}
+type group struct {
+	ID, Title string
+	Limit     int
+	Daily     bool
+}
+type pageData struct {
+	Groups  []group
+	Group   group
+	Report  response
+	History []response
+	CSRF    string
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY,title TEXT NOT NULL, max_active INTEGER NOT NULL DEFAULT 5,daily INTEGER NOT NULL DEFAULT 1,last_daily TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS cycles(group_id TEXT NOT NULL REFERENCES groups(id),number INTEGER NOT NULL,started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,completed TEXT,PRIMARY KEY(group_id,number));
+CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,cycle INTEGER NOT NULL,user_id TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,number INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('reserved','read','cancelled')),created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,read_at TEXT,FOREIGN KEY(group_id,cycle) REFERENCES cycles(group_id,number),CHECK(start>=0 AND end<=6236 AND start<end));
+CREATE INDEX IF NOT EXISTS claims_cycle ON claims(group_id,cycle,status,start,end);
+CREATE INDEX IF NOT EXISTS claims_user ON claims(group_id,user_id,status);
+CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,result TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,message TEXT NOT NULL,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TRIGGER IF NOT EXISTS no_overlap BEFORE INSERT ON claims WHEN NEW.status IN ('reserved','read') AND EXISTS(SELECT 1 FROM claims WHERE group_id=NEW.group_id AND cycle=NEW.cycle AND status IN ('reserved','read') AND start<NEW.end AND end>NEW.start) BEGIN SELECT RAISE(ABORT,'overlap'); END;
+`
+
+func init() {
+	if err := json.Unmarshal(quranJSON, &boundaries); err != nil {
+		panic(err)
+	}
+	for k, n := range map[string]int{"sura": 114, "juz": 30, "hizb": 120, "page": 604} {
+		b := boundaries[k]
+		if len(b) != n+1 || b[0] != 0 || b[n] != total {
+			panic("invalid Quran metadata")
+		}
+		for i := 1; i < len(b); i++ {
+			if b[i] <= b[i-1] {
+				panic("invalid boundaries")
+			}
+		}
+	}
+}
+func env(k, v string) string {
+	if x := os.Getenv(k); x != "" {
+		return x
+	}
+	return v
+}
+func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+func reference(i int) string {
+	b := boundaries["sura"]
+	s := sort.Search(len(b), func(j int) bool { return b[j] > i }) - 1
+	return fmt.Sprintf("%d:%d", s+1, i-b[s]+1)
+}
+func label(k string, n, a, b int) string {
+	return fmt.Sprintf("%s %d (سوره:آیه %s تا %s)", labels[k], n, reference(a), reference(b-1))
+}
+func openDB(path string) (*sql.DB, error) {
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		return nil, e
+	}
+	db, e := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on&_txlock=immediate")
+	if e != nil {
+		return nil, e
+	}
+	db.SetMaxOpenConns(1)
+	if _, e = db.Exec(schema); e != nil {
+		db.Close()
+		return nil, e
+	}
+	return db, nil
+}
+func current(tx *sql.Tx, g string) (int, error) {
+	var c int
+	e := tx.QueryRow("SELECT number FROM cycles WHERE group_id=? AND completed IS NULL", g).Scan(&c)
+	return c, e
+}
+func getEntries(tx *sql.Tx, g string, c int, user string) ([]entry, error) {
+	q := "SELECT id,cycle,number,start,end,name,kind,status FROM claims WHERE group_id=? AND cycle=? AND status!='cancelled'"
+	args := []any{g, c}
+	if user != "" {
+		q += " AND user_id=?"
+		args = append(args, user)
+	}
+	q += " ORDER BY start"
+	rows, e := tx.Query(q, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []entry{}
+	for rows.Next() {
+		var v entry
+		if e = rows.Scan(&v.ID, &v.Cycle, &v.Number, &v.Start, &v.End, &v.Name, &v.Kind, &v.Status); e != nil {
+			return nil, e
+		}
+		v.Label = label(v.Kind, v.Number, v.Start, v.End)
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+func report(tx *sql.Tx, g string, c int) (response, error) {
+	r := response{Cycle: c}
+	var e error
+	r.Entries, e = getEntries(tx, g, c, "")
+	if e != nil {
+		return r, e
+	}
+	if e = tx.QueryRow("SELECT count(*) FROM cycles WHERE group_id=? AND completed IS NOT NULL", g).Scan(&r.Completed); e != nil {
+		return r, e
+	}
+	for _, v := range r.Entries {
+		if v.Status == "read" {
+			r.Read += v.End - v.Start
+		} else {
+			r.Reserved += v.End - v.Start
+		}
+	}
+	rows, e := tx.Query(`SELECT max(name),sum(kind='juz'),sum(kind='hizb'),sum(kind='page'),sum(end-start) FROM claims WHERE group_id=? AND cycle=? AND status='read' GROUP BY user_id ORDER BY sum(end-start) DESC,user_id`, g, c)
+	if e != nil {
+		return r, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p person
+		if e = rows.Scan(&p.Name, &p.Juz, &p.Hizb, &p.Page, &p.Verses); e != nil {
+			return r, e
+		}
+		r.People = append(r.People, p)
+	}
+	return r, rows.Err()
+}
+func reportText(r response) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "📖 هم‌آیه | ختم %d\nپیشرفت: %.1f%% (%d از %d آیه)\nرزرو: %d آیه | آزاد: %d آیه\nختم‌های کامل: %d\n", r.Cycle, float64(r.Read)*100/total, r.Read, total, r.Reserved, total-r.Read-r.Reserved, r.Completed)
+	for _, p := range r.People {
+		fmt.Fprintf(&b, "• %s: %d جزء، %d حزب، %d نوبت صفحه؛ %d آیه\n", p.Name, p.Juz, p.Hizb, p.Page, p.Verses)
+	}
+	return b.String()
+}
+func available(k string, entries []entry) []option {
+	b := boundaries[k]
+	if labels[k] == "" {
+		return nil
+	}
+	var out []option
+	for i := 1; i < len(b); i++ {
+		a, z := b[i-1], b[i]
+		pos := a
+		for _, v := range entries {
+			if v.End <= pos {
+				continue
+			}
+			if v.Start >= z {
+				break
+			}
+			if v.Start > pos && k == "page" {
+				end := min(z, v.Start)
+				out = append(out, option{i, pos, end, label(k, i, pos, end)})
+				break
+			}
+			pos = max(pos, v.End)
+			if pos >= z {
+				break
+			}
+		}
+		if k != "page" {
+			free := true
+			for _, v := range entries {
+				if v.Start < z && v.End > a {
+					free = false
+					break
+				}
+			}
+			if free {
+				out = append(out, option{i, a, z, label(k, i, a, z)})
+			}
+		} else if pos < z { // first gap only, unless already emitted
+			if len(out) == 0 || out[len(out)-1].Number != i {
+				out = append(out, option{i, pos, z, label(k, i, pos, z)})
+			}
+		}
+	}
+	return out
+}
+func (s *server) action(q request) (response, error) {
+	tx, e := s.db.Begin()
+	if e != nil {
+		return response{}, e
+	}
+	defer tx.Rollback()
+	r := response{}
+	mut := q.Action == "reserve" || q.Action == "read" || q.Action == "cancel"
+	if mut && q.Event != "" {
+		var cached string
+		e = tx.QueryRow("SELECT result FROM events WHERE id=?", q.Group+":"+q.Event).Scan(&cached)
+		if e == nil {
+			e = json.Unmarshal([]byte(cached), &r)
+			return r, e
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			return r, e
+		}
+	}
+	c, e := current(tx, q.Group)
+	if errors.Is(e, sql.ErrNoRows) {
+		return response{Message: "این گروه هنوز فعال نشده است. شناسه گروه: " + q.Group}, nil
+	}
+	if e != nil {
+		return r, e
+	}
+	r.Cycle = c
+	switch q.Action {
+	case "status":
+		r, e = report(tx, q.Group, c)
+		if e == nil {
+			r.Message = reportText(r)
+		}
+	case "list", "reserve":
+		if labels[q.Kind] == "" {
+			r.Message = "نوع قرائت نامعتبر است."
+			break
+		}
+		all, err := getEntries(tx, q.Group, c, "")
+		if err != nil {
+			return r, err
+		}
+		opts := available(q.Kind, all)
+		if q.Action == "list" {
+			r.Options = opts
+			r.Message = "بخش آزاد را انتخاب کنید."
+			break
+		}
+		if q.Cycle != c {
+			r.Message = "دوره تغییر کرده است؛ فهرست را دوباره باز کنید."
+			break
+		}
+		var limit, active int
+		if e = tx.QueryRow("SELECT max_active FROM groups WHERE id=?", q.Group).Scan(&limit); e != nil {
+			return r, e
+		}
+		if e = tx.QueryRow("SELECT count(*) FROM claims WHERE group_id=? AND cycle=? AND user_id=? AND status='reserved'", q.Group, c, q.User).Scan(&active); e != nil {
+			return r, e
+		}
+		if active >= limit {
+			r.Message = "سقف رزرو فعال شما تکمیل شده است."
+			break
+		}
+		var found *option
+		for _, o := range opts {
+			if o.Number == q.Number && o.Start == q.ID {
+				found = &o
+				break
+			}
+		}
+		if found == nil {
+			r.Message = "این محدوده دیگر آزاد نیست؛ دوباره انتخاب کنید."
+			break
+		}
+		_, e = tx.Exec("INSERT INTO claims(group_id,cycle,user_id,name,kind,number,start,end,status) VALUES(?,?,?,?,?,?,?,?,'reserved')", q.Group, c, q.User, q.Name, q.Kind, found.Number, found.Start, found.End)
+		r.Message = "✅ رزرو شد: " + found.Label + "\nپس از قرائت، از «رزروهای من» پایان را ثبت کنید."
+	case "mine":
+		r.Entries, e = getEntries(tx, q.Group, c, q.User)
+		r.Message = "قرائت‌های من"
+	case "read", "cancel":
+		status := "read"
+		if q.Action == "cancel" {
+			status = "cancelled"
+		}
+		var res sql.Result
+		res, e = tx.Exec("UPDATE claims SET status=?,read_at=CASE WHEN ?='read' THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=? AND group_id=? AND cycle=? AND user_id=? AND status='reserved'", status, status, q.ID, q.Group, c, q.User)
+		if e != nil {
+			return r, e
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return r, err
+		}
+		if n == 0 {
+			r.Message = "رزرو فعال متعلق به شما یافت نشد."
+			break
+		}
+		if status == "cancelled" {
+			r.Message = "رزرو آزاد شد."
+			break
+		}
+		r.Message = "✅ قرائت ثبت شد. قبول باشد."
+		summary, err := report(tx, q.Group, c)
+		if err != nil {
+			return r, err
+		}
+		if summary.Read == total {
+			if _, e = tx.Exec("UPDATE cycles SET completed=CURRENT_TIMESTAMP WHERE group_id=? AND number=?", q.Group, c); e != nil {
+				return r, e
+			}
+			summary.Completed++
+			if _, e = tx.Exec("INSERT INTO cycles(group_id,number) VALUES(?,?)", q.Group, c+1); e != nil {
+				return r, e
+			}
+			if _, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", q.Group, "🌙 ختم کامل شد!\n"+reportText(summary)+"\nدوره جدید آغاز شد."); e != nil {
+				return r, e
+			}
+			r.Message += "\nختم کامل شد؛ دور بعدی آغاز شد."
+		}
+	default:
+		r.Message = "درخواست نامعتبر."
+	}
+	if e != nil {
+		return r, e
+	}
+	if mut && q.Event != "" {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			return r, err
+		}
+		if _, e = tx.Exec("INSERT INTO events(id,result) VALUES(?,?)", q.Group+":"+q.Event, string(raw)); e != nil {
+			return r, e
+		}
+	}
+	return r, tx.Commit()
+}
+func jsonOut(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+func (s *server) authorized(w http.ResponseWriter, r *http.Request) bool {
+	if !equal(r.Header.Get("Authorization"), "Bearer "+s.botKey) {
+		http.Error(w, "Unauthorized", 401)
+		return false
+	}
+	return true
+}
+func (s *server) api(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(w, r) {
+		return
+	}
+	var q request
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&q) != nil || q.Group == "" || q.User == "" || len(q.Group) > 64 || len(q.User) > 64 || len(q.Name) > 200 || len(q.Event) > 100 {
+		http.Error(w, "Bad request", 400)
+		return
+	}
+	out, e := s.action(q)
+	if e != nil {
+		log.Print("action: ", e)
+		http.Error(w, "Database error", 500)
+		return
+	}
+	jsonOut(w, out)
+}
+func (s *server) outbox(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(w, r) {
+		return
+	}
+	type msg struct {
+		ID             int
+		Group, Message string
+	}
+	rows, e := s.db.Query("SELECT id,group_id,message FROM outbox ORDER BY id LIMIT 20")
+	if e != nil {
+		http.Error(w, "Database error", 500)
+		return
+	}
+	defer rows.Close()
+	out := []msg{}
+	for rows.Next() {
+		var m msg
+		if e = rows.Scan(&m.ID, &m.Group, &m.Message); e != nil {
+			http.Error(w, "Database error", 500)
+			return
+		}
+		out = append(out, m)
+	}
+	if rows.Err() != nil {
+		http.Error(w, "Database error", 500)
+		return
+	}
+	jsonOut(w, out)
+}
+func (s *server) ack(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(w, r) {
+		return
+	}
+	var q struct{ ID int }
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&q) != nil || q.ID <= 0 {
+		http.Error(w, "Bad request", 400)
+		return
+	}
+	if _, e := s.db.Exec("DELETE FROM outbox WHERE id=?", q.ID); e != nil {
+		http.Error(w, "Database error", 500)
+		return
+	}
+	w.WriteHeader(204)
+}
+func (s *server) groups() ([]group, error) {
+	rows, e := s.db.Query("SELECT id,title,max_active,daily FROM groups ORDER BY title")
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []group{}
+	for rows.Next() {
+		var g group
+		if e = rows.Scan(&g.ID, &g.Title, &g.Limit, &g.Daily); e != nil {
+			return nil, e
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+func (s *server) admin(w http.ResponseWriter, r *http.Request) {
+	u, p, ok := r.BasicAuth()
+	if !ok || !equal(u, "admin") || !equal(p, s.adminPassword) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Hamayeh", charset="UTF-8"`)
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	csrf := fmt.Sprintf("%x", sha256.Sum256([]byte("csrf:"+s.botKey+":"+s.adminPassword)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "DENY")
+	if r.Method == "POST" {
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" || r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "https://"+r.Host && r.Header.Get("Origin") != "http://"+r.Host {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if r.ParseForm() != nil {
+			http.Error(w, "Bad form", 400)
+			return
+		}
+		if !equal(r.Form.Get("csrf"), csrf) {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		id := r.Form.Get("group")
+		if _, e := strconv.ParseInt(id, 10, 64); e != nil {
+			http.Error(w, "Invalid chat ID", 400)
+			return
+		}
+		tx, e := s.db.Begin()
+		if e != nil {
+			http.Error(w, "Database error", 500)
+			return
+		}
+		defer tx.Rollback()
+		switch r.Form.Get("action") {
+		case "group":
+			title := strings.TrimSpace(r.Form.Get("title"))
+			limit, _ := strconv.Atoi(r.Form.Get("limit"))
+			if title == "" || len(title) > 200 || limit < 1 || limit > 100 {
+				http.Error(w, "Invalid settings", 400)
+				return
+			}
+			_, e = tx.Exec("INSERT INTO groups(id,title,max_active,daily) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,max_active=excluded.max_active,daily=excluded.daily", id, title, limit, r.Form.Get("daily") == "on")
+			if e == nil {
+				_, e = tx.Exec("INSERT OR IGNORE INTO cycles(group_id,number) VALUES(?,1)", id)
+			}
+		case "report":
+			var c int
+			c, e = current(tx, id)
+			if e == nil {
+				var rep response
+				rep, e = report(tx, id, c)
+				if e == nil {
+					_, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", id, reportText(rep))
+				}
+			}
+		case "cancel":
+			var claim int
+			claim, e = strconv.Atoi(r.Form.Get("claim"))
+			if e == nil {
+				_, e = tx.Exec("UPDATE claims SET status='cancelled' WHERE group_id=? AND id=? AND status='reserved'", id, claim)
+			}
+		default:
+			http.Error(w, "Bad action", 400)
+			return
+		}
+		if e != nil {
+			log.Print(e)
+			http.Error(w, "Database error", 500)
+			return
+		}
+		if tx.Commit() != nil {
+			http.Error(w, "Database error", 500)
+			return
+		}
+		http.Redirect(w, r, "/?group="+id, 303)
+		return
+	}
+	groups, e := s.groups()
+	if e != nil {
+		http.Error(w, "Database error", 500)
+		return
+	}
+	d := pageData{Groups: groups, CSRF: csrf}
+	id := r.URL.Query().Get("group")
+	if id == "" && len(groups) > 0 {
+		id = groups[0].ID
+	}
+	for _, g := range groups {
+		if g.ID == id {
+			d.Group = g
+			break
+		}
+	}
+	if d.Group.ID != "" {
+		tx, e := s.db.Begin()
+		if e != nil {
+			http.Error(w, "Database error", 500)
+			return
+		}
+		defer tx.Rollback()
+		c, e := current(tx, id)
+		if e == nil {
+			d.Report, e = report(tx, id, c)
+		}
+		if e == nil {
+			rows, err := tx.Query("SELECT number FROM cycles WHERE group_id=? AND completed IS NOT NULL ORDER BY number DESC LIMIT 50", id)
+			if err != nil {
+				e = err
+			} else {
+				var nums []int
+				for rows.Next() {
+					var n int
+					if err = rows.Scan(&n); err != nil {
+						break
+					}
+					nums = append(nums, n)
+				}
+				if err == nil {
+					err = rows.Err()
+				}
+				rows.Close()
+				if err != nil {
+					e = err
+				} else {
+					for _, n := range nums {
+						var h response
+						h, e = report(tx, id, n)
+						if e != nil {
+							break
+						}
+						d.History = append(d.History, h)
+					}
+				}
+			}
+		}
+		if e != nil {
+			http.Error(w, "Database error", 500)
+			return
+		}
+		tx.Commit()
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if e = s.ui.Execute(w, d); e != nil {
+		log.Print(e)
+	}
+}
+func (s *server) daily(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := time.Now().In(time.FixedZone("Tehran", 12600))
+			if now.Hour() != 21 {
+				continue
+			}
+			gs, e := s.groups()
+			if e != nil {
+				continue
+			}
+			for _, g := range gs {
+				if !g.Daily {
+					continue
+				}
+				func() {
+					tx, e := s.db.Begin()
+					if e != nil {
+						return
+					}
+					defer tx.Rollback()
+					day := now.Format("2006-01-02")
+					res, e := tx.Exec("UPDATE groups SET last_daily=? WHERE id=? AND last_daily!=?", day, g.ID, day)
+					if e != nil {
+						return
+					}
+					n, e := res.RowsAffected()
+					if e != nil || n == 0 {
+						return
+					}
+					c, e := current(tx, g.ID)
+					if e != nil {
+						return
+					}
+					rep, e := report(tx, g.ID, c)
+					if e != nil {
+						return
+					}
+					if _, e = tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)", g.ID, "گزارش روزانه\n"+reportText(rep)); e == nil {
+						tx.Commit()
+					}
+				}()
+			}
+		}
+	}
+}
+func main() {
+	key, pwd := os.Getenv("BOT_API_KEY"), os.Getenv("ADMIN_PASSWORD")
+	if len(key) < 24 || len(pwd) < 12 {
+		log.Fatal("Configure BOT_API_KEY (24+ chars) and ADMIN_PASSWORD (12+ chars)")
+	}
+	db, e := openDB(env("DB_PATH", "/data/hamayeh.db"))
+	if e != nil {
+		log.Fatal(e)
+	}
+	defer db.Close()
+	ui := template.Must(template.New("admin").Funcs(template.FuncMap{"pct": func(n int) string { return fmt.Sprintf("%.1f", float64(n)*100/total) }, "label": label, "free": func(a, b int) int { return total - a - b }}).Parse(adminHTML))
+	s := &server{db, key, pwd, ui}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if db.PingContext(r.Context()) != nil {
+			http.Error(w, "unhealthy", 503)
+			return
+		}
+		fmt.Fprint(w, "ok")
+	})
+	mux.HandleFunc("POST /api/action", s.api)
+	mux.HandleFunc("GET /api/outbox", s.outbox)
+	mux.HandleFunc("POST /api/ack", s.ack)
+	mux.HandleFunc("GET /{$}", s.admin)
+	mux.HandleFunc("POST /{$}", s.admin)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go s.daily(ctx)
+	h := &http.Server{Addr: ":" + env("PORT", "8080"), Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		h.Shutdown(c)
+	}()
+	log.Print("Listening on ", h.Addr)
+	if e = h.ListenAndServe(); e != nil && !errors.Is(e, http.ErrServerClosed) {
+		log.Fatal(e)
+	}
+}
