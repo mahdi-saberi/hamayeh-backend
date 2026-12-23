@@ -52,6 +52,7 @@ func (b *Bot) sendEmbeddedPhoto(ctx context.Context, chat, caption, art string, 
 	if err = json.NewDecoder(io.LimitReader(res.Body,4<<20)).Decode(&result); err != nil || !result.OK {
 		return "",errors.New("Bale sendPhoto rejected request")
 	}
+	notePrivateSend(ctx,result.Result.MessageID)
 	return string(result.Result.MessageID),nil
 }
 
