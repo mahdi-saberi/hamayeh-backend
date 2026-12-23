@@ -95,8 +95,42 @@ func TestOccasionCalendar(t *testing.T) {
 	if y!=1448 || m!=7 || day!=13 { t.Fatalf("hijri date: %d-%d-%d",y,m,day) }
 	if got:=occasionForDate(d,0);got.art!="celebration" || !strings.Contains(got.message,"علی") { t.Fatalf("incorrect occasion: %+v",got) }
 	if got:=occasionForDate(d,2);got.art!="mourning" {t.Fatalf("offset not applied: %+v",got)}
-	for _,name:=range []string{"welcome","celebration","mourning","ramadan"} {
+	for _,name:=range []string{"welcome","celebration","mourning","ramadan","heritage"} {
 		b,err:=artFS.ReadFile("art/"+name+".jpg")
 		if err!=nil || len(b)<2 || b[0]!=0xff || b[1]!=0xd8 {t.Fatalf("invalid art: %s, %v",name,err)}
 	}
+}
+
+func TestExtendedCalendarCoverage(t *testing.T) {
+	if len(historicalOccasions)<150 { t.Fatal("extended calendar incomplete") }
+	for key, o := range historicalOccasions {
+		if key[0]<1 || key[0]>12 || key[1]<1 || key[1]>30 || o.message=="" { t.Fatalf("invalid date: %v", key) }
+		if _,err:=artFS.ReadFile("art/"+o.art+".jpg");err!=nil {t.Fatal(err)}
+	}
+	start:=time.Date(2026,1,1,12,0,0,0,time.UTC)
+	for i:=0;i<366;i++ {
+		o:=occasionForDate(start.AddDate(0,0,i),0)
+		if o.message=="" {t.Fatal("empty daily message")}
+		if _,err:=artFS.ReadFile("art/"+o.art+".jpg");err!=nil {t.Fatal(err)}
+	}
+	if got:=dailyReflection(4,2);got.art!="welcome" || !strings.Contains(got.message,"پیشنهاد تلاوت امروز") {t.Fatalf("invalid fallback: %+v",got)}
+}
+
+func TestCompactGroupAnnouncement(t *testing.T) {
+	var sent struct { Text string; ReplyMarkup json.RawMessage `json:"reply_markup"` }
+	api:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+		switch r.URL.Path {
+		case "/answerCallbackQuery": w.Write([]byte(`{"ok":true}`))
+		case "/api/action": w.Write([]byte(`{"Cycle":1,"Message":"long response","Announcement":"مهدی، صفحه 274 را رزرو کرد."}`))
+		case "/sendMessage":
+			if err:=json.NewDecoder(r.Body).Decode(&sent);err!=nil {t.Error(err)}
+			w.Write([]byte(`{"ok":true}`))
+		default: t.Errorf("unexpected path %s",r.URL.Path); http.Error(w,"not found",404)
+		}
+	}))
+	defer api.Close()
+	b:= &Bot{base:api.URL,api:api.URL,client:api.Client()}
+	u:=Update{ID:1,Callback:&Callback{ID:"click",From:User{ID:"12"},Message:Message{Chat:Chat{ID:"123",Type:"group"}},Data:"reserve:page:1:274:1"}}
+	if err:=b.handle(context.Background(),u);err!=nil {t.Fatal(err)}
+	if sent.Text!="مهدی، صفحه ۲۷۴ را رزرو کرد." || (len(sent.ReplyMarkup)>0 && string(sent.ReplyMarkup)!="null") { t.Fatalf("unexpected response: %+v",sent) }
 }

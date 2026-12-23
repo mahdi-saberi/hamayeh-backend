@@ -72,6 +72,7 @@ type Entry struct {
 	Name, Kind, Status, Label     string
 }
 type Response struct {
+	Announcement string
 	Message string
 	Cycle   int
 	Read, Reserved, Completed int
@@ -382,6 +383,9 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 	if e := b.backend(ctx, "POST", "/api/action", q, &res); e != nil {
 		return e
 	}
+	if res.Announcement != "" && (q.Action=="reserve" || q.Action=="read" || q.Action=="cancel") {
+		return b.send(ctx,q.Group,fa(res.Announcement),nil)
+	}
 	text, buttons := fa(res.Message), menu()
 	if res.Cycle == 0 {
 		text := "🌿 به هم‌تلاوت خوش آمدید.\nاین گروه هنوز توسط مدیر فعال نشده است.\nبرای دریافت شناسه گروه، /id را ارسال کنید."
@@ -435,10 +439,11 @@ func (b *Bot) outbox(ctx context.Context) {
 	for _, m := range msgs {
 		var e error
 		theme := themeFor(time.Now())
-		if strings.HasPrefix(m.Message, "گزارش روزانه") && theme.art != "welcome" {
-			e = b.sendWithArt(ctx, m.Group, theme.message+"\n\n"+fa(m.Message), menu(), theme.art)
+		if strings.HasPrefix(m.Message, "گزارش روزانه") {
+			text := theme.message+"\n\n"+fa(m.Message)
+			if theme.art != "welcome" { e=b.sendWithArt(ctx,m.Group,text,nil,theme.art) } else { e=b.send(ctx,m.Group,text,nil) }
 		} else {
-			e = b.send(ctx, m.Group, fa(m.Message), menu())
+			e = b.send(ctx, m.Group, fa(m.Message), nil)
 		}
 		if e != nil {
 			log.Print(e)
