@@ -101,6 +101,8 @@ type Bot struct {
 	client         *http.Client
 	flowMu sync.Mutex
 	flows map[string]privateMessages
+    activeGroupMu sync.Mutex
+    activeGroups map[string]string
 }
 
 var labels = map[string]string{"juz": "جزء", "hizb": "حزب", "page": "صفحه"}
@@ -412,7 +414,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	}
 	text, buttons := fa(res.Message), menu()
 	if res.Cycle==0 {
-		return b.send(ctx,privateChat,"این گروه دیگر فعال نیست.",[][]Button{{{"انتخاب گروه","groups"}}})
+		return b.send(ctx,privateChat,"این گروه دیگر فعال نیست.",nil)
 	}
 	if q.Action=="reader" && res.ReaderID>0 {
 		return b.showReading(ctx,privateChat,group.ID,res,offset,parts[0]=="audio",false)
@@ -422,7 +424,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	}
 	if data=="welcome" {
 		theme:=themeFor(time.Now())
-		return b.sendWithArt(ctx,privateChat,group.Title+"\n\n"+welcomeText(res,theme),scopeButtons(group.ID,menu()),theme.art)
+		return b.sendWithArt(ctx,privateChat,group.Title+"\n\n"+welcomeText(res,theme),scopeButtons(group.ID,menu()),devotionalArt(theme,time.Now()))
 	}
 	if data == "menu" {
 		text = "🌿 "+group.Title+"\n\n" + progress(res) + "\n\nنوع قرائت را انتخاب کنید."

@@ -2,7 +2,6 @@ package balebot
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"strconv"
 	"time"
@@ -24,7 +23,7 @@ func (b *Bot) isMember(ctx context.Context, group,user string) bool {
 
 // Scope every action to its original group, so old menus cannot mutate a new group.
 func scopeButtons(group string,buttons [][]Button) [][]Button {
-	out:=make([][]Button,0,len(buttons)+1)
+	out:=make([][]Button,0,len(buttons))
 	for _,row:=range buttons {
 		var rr []Button
 		for _,button:=range row {
@@ -33,7 +32,7 @@ func scopeButtons(group string,buttons [][]Button) [][]Button {
 		}
 		out=append(out,rr)
 	}
-	return append(out,[]Button{{"تغییر گروه","groups"}})
+	return out
 }
 
 // Re-verify live membership before exposing group names or every group-scoped action.
@@ -46,29 +45,39 @@ func (b *Bot) resolveGroup(ctx context.Context, chat,user,data string)(botGroup,
 			if _,err:=strconv.ParseInt(p[1],10,64);err==nil {
 				for _,g:=range groups {
 					if g.ID==p[1] && b.isMember(ctx,g.ID,user) {
-						return g,p[2],false,nil
+						b.rememberGroup(user,g.ID)
+                        if p[2]=="groups"{p[2]="menu"}
+                        return g,p[2],false,nil
 					}
 				}
 			}
 		}
-		return botGroup{},"",true,b.send(ctx,chat,Copy("access"),[][]Button{{{"انتخاب گروه","groups"}}})
+		return botGroup{},"",true,b.send(ctx,chat,Copy("access"),nil)
 	}
 	switch data {
 	case "welcome","menu","status","mine","groups":
 	default:
-		return botGroup{},"",true,b.send(ctx,chat,"منوی قبلی منقضی شده است. دوباره گروه خود را انتخاب کنید.",[][]Button{{{"انتخاب گروه","groups"}}})
+		return botGroup{},"",true,b.send(ctx,chat,Copy("choose"),nil)
 	}
 	var allowed []botGroup
 	for _,g:=range groups {if b.isMember(ctx,g.ID,user){allowed=append(allowed,g)}}
-	if len(allowed)==1 && data!="groups" {return allowed[0],data,false,nil}
+	if data=="groups"{data="menu"}
+    if len(allowed)==1 {b.rememberGroup(user,allowed[0].ID);return allowed[0],data,false,nil}
+    b.activeGroupMu.Lock()
+    remembered:=b.activeGroups[user]
+    b.activeGroupMu.Unlock()
+    for _,g:=range allowed{if g.ID==remembered{return g,data,false,nil}}
 	if len(allowed)==0 {
 		theme:=themeFor(time.Now())
 		text:=Copy("welcome")+"\n\n"+Copy("missing")
-		return botGroup{},"",true,b.sendWithArt(ctx,chat,theme.message+"\n\n"+text,[][]Button{{{"بررسی دوباره","groups"}}},theme.art)
+		return botGroup{},"",true,b.sendWithArt(ctx,chat,theme.message+"\n\n"+text,[][]Button{{{"بررسی دوباره","welcome"}}},devotionalArt(theme,time.Now()))
 	}
-	action:=data
-	if action=="groups" {action="menu"}
-	var buttons [][]Button
-	for _,g:=range allowed {buttons=append(buttons,[]Button{{g.Title,fmt.Sprintf("g:%s:%s",g.ID,action)}})}
-	return botGroup{},"",true,b.send(ctx,chat,Copy("choose"),buttons)
+	return botGroup{},"",true,b.send(ctx,chat,Copy("choose"),nil)
+}
+
+func(b *Bot) rememberGroup(user,group string){
+ b.activeGroupMu.Lock()
+ defer b.activeGroupMu.Unlock()
+ if b.activeGroups==nil{b.activeGroups=make(map[string]string)}
+ b.activeGroups[user]=group
 }

@@ -22,18 +22,23 @@ func dashboardText(d dashboardState,now time.Time) string {
  heading:="📖 هم‌تلاوت"
  if title!="" && title!="هم‌تلاوت" && title!="هم تلاوت" && title!="همتلاوت"{heading+=" | "+title}
  read:=min(total,max(0,d.Read));reserved:=min(total-read,max(0,d.Reserved))
- text:=heading+"\n"+fa(fmt.Sprintf("ختم شماره %d • %.1f درصد پیشرفت\n\n✅ خوانده‌شده: %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه | ختم کامل: %d",d.Cycle,float64(read)*100/total,read,reserved,total-read-reserved,d.Completed))
- if d.Daily {text+="\n\n"+themeFor(now).message}
- return heading+"\n\n"+Copy("join")+"\n"+StartURL(d.Group,"welcome")+"\n\n"+strings.TrimPrefix(text,heading+"\n")
+ done:=read*10/total
+ bar:=strings.Repeat("🟩",done)+strings.Repeat("⬜",10-done)
+ text:=heading+"\n"+Copy("intent")+"\n\n"+Copy("join")+"\n\n"+
+ fa(fmt.Sprintf("ختم شماره %d  •  %.1f٪\n",d.Cycle,float64(read)*100/total))+bar+"\n"+
+ fa(fmt.Sprintf("✅ تلاوت‌شده: %d  |  🔖 رزرو: %d\n▫️ آزاد: %d آیه  |  ختم کامل: %d",read,reserved,total-read-reserved,d.Completed))
+ if d.Daily{text+="\n\n"+themeFor(now).message}
+ if utf8.RuneCountInString(text)>900{text=string([]rune(text)[:897])+"…"}
+ return text
 }
 // Three local-time slots: 06:00, 14:00, 22:00. Until dawn, retain the previous evening's art.
 // Occasion text may update at midnight independently.
 func dashboardArt(d dashboardState,now time.Time) string {
  t:=now.In(time.FixedZone("Tehran",12600))
- slot:=""
- switch{case t.Hour()<6:t=t.AddDate(0,0,-1);slot="_evening";case t.Hour()<14:slot="_morning";case t.Hour()<22:slot="";default:slot="_evening"}
- base:="welcome";if d.Daily{base=themeFor(t).art}
- return base+slot
+ if t.Hour()<6 {t=t.AddDate(0,0,-1);t=time.Date(t.Year(),t.Month(),t.Day(),22,0,0,0,t.Location())}
+ theme:=everyday
+ if d.Daily{theme=themeFor(t)}
+ return devotionalArt(theme,t)
 }
 func (b *Bot) syncDashboards(ctx context.Context) {
  var states []dashboardState
@@ -50,8 +55,8 @@ func (b *Bot) syncDashboard(ctx context.Context,d dashboardState) error {
 func (b *Bot) syncDashboardAt(ctx context.Context,d dashboardState,now time.Time) error {
  text,art:=dashboardText(d,now),dashboardArt(d,now)
  link:=PublicURL(b.key,d.Group)
- buttons:=[][]Button{{{"👋 عضویت و شروع بازو",StartURL(d.Group,"welcome")}},{{"📖 مشاهده ختم و انتخاب سهم",link}}}
- digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text+link)))
+ buttons:=[][]Button{{{"👋 عضویت و شروع بازو",StartURL(d.Group,"welcome")}},{{"📖 انتخاب سهم و وضعیت ختم",link}},{{"🔖 سهم‌های من / ثبت تلاوت",StartURL(d.Group,"mine")}}}
+ digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text+link+StartURL(d.Group,"welcome")+"v2")))
  save:=func()error{return b.backend(ctx,"POST","/api/dashboard",d,nil)}
  // Finish a previously started replacement before sending any new photo.
  finish:=func()error{

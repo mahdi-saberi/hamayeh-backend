@@ -32,7 +32,7 @@ var quranJSON []byte
 //go:embed admin.html
 var adminHTML string
 
-//go:embed internal/balebot/art/heritage_morning.jpg
+//go:embed internal/balebot/art/devotional_lantern.jpg
 var adminHeaderJPEG []byte
 
 const total = 6236

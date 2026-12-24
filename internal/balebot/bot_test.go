@@ -179,7 +179,7 @@ func TestDashboardSingleMessage(t *testing.T) {
  d:=dashboardState{Group:"456",Title:"ختم",Cycle:1,MessageID:"82",Pinned:true}
  now:=time.Date(2026,12,23,9,0,0,0,time.FixedZone("Tehran",12600))
  if err:=b.syncDashboardAt(context.Background(),d,now);err!=nil{t.Fatal(err)}
- if stored.MessageID!="83"||!stored.Pinned||stored.ArtKey!="welcome_morning"||stored.OldMessageID!=""||creates!=1||pins!=1||deletes!=1{t.Fatalf("bad migration %+v",stored)}
+ if stored.MessageID!="83"||!stored.Pinned||stored.ArtKey!="devotional_circle"||stored.OldMessageID!=""||creates!=1||pins!=1||deletes!=1{t.Fatalf("bad migration %+v",stored)}
  d=stored
  if err:=b.syncDashboardAt(context.Background(),d,now);err!=nil{t.Fatal(err)}
  if creates!=1||edits!=0||pins!=1{t.Fatal("unchanged status recreated")}
@@ -188,7 +188,7 @@ func TestDashboardSingleMessage(t *testing.T) {
  if creates!=1||edits!=1||pins!=1{t.Fatal("changed status not edited")}
  d=stored
  if err:=b.syncDashboardAt(context.Background(),d,now.Add(5*time.Hour));err!=nil{t.Fatal(err)}
- if creates!=2||pins!=2||deletes!=2||stored.MessageID!="84"||stored.ArtKey!="welcome"||stored.OldMessageID!=""{t.Fatalf("bad rotation %+v",stored)}
+ if creates!=2||pins!=2||deletes!=2||stored.MessageID!="84"||stored.ArtKey!=dashboardArt(d,now.Add(5*time.Hour))||stored.OldMessageID!=""{t.Fatalf("bad rotation %+v",stored)}
 }
 
 func TestOutboxDashboardDeletion(t *testing.T) {
@@ -217,4 +217,14 @@ func TestUndoOptionsPagination(t *testing.T){
  r.Entries=append(r.Entries,Entry{ID:99,Status:"reserved"})
  _,buttons:=undoOptions(r,8)
  if len(buttons)!=4||buttons[0][0].Data!="undo_preview:9"||buttons[1][0].Data!="undo_preview:10"||buttons[2][0].Data!="undo_list:0"{t.Fatalf("bad correction list %+v",buttons)}
+}
+
+func TestNoGroupSelector(t *testing.T) {
+ buttons:=scopeButtons("42",menu())
+ for _,row:=range buttons{for _,v:=range row{if strings.Contains(v.Data,"groups"){t.Fatal("group selector exposed")}}}
+}
+func TestDevotionalAssets(t *testing.T){
+ for _,name:=range []string{"circle","lantern","najaf","karbala","mashhad","kazimayn","samarra","baqi"}{
+  if _,err:=artFS.ReadFile("art/devotional_"+name+".jpg");err!=nil{t.Fatal(err)}
+ }
 }
