@@ -227,7 +227,7 @@ func progress(r Response) string {
 	return fa(fmt.Sprintf("ختم شماره %d | %.1f درصد\n✅ تلاوت‌شده: %d از %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه\nختم‌های کامل: %d",r.Cycle,float64(read)*100/total,read,total,reserved,total-read-reserved,r.Completed))
 }
 func welcomeText(r Response, theme occasion) string {
-	return "🌿 به هم‌تلاوت خوش آمدید\n\n" + theme.message + "\n\n" + progress(r) + "\n\nسهم خود را از قرآن انتخاب کنید؛ پس از تلاوت، پایان آن را در «رزروهای من» ثبت کنید."
+	return Copy("welcome")+"\n\n" + theme.message + "\n\n" + progress(r) + "\n\n"+Copy("guide")
 }
 
 func options(resp Response, k string, offset int) (string, [][]Button) {
@@ -315,6 +315,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 			data = "id"
 		case "/start":
 			data = "welcome"
+            if len(cmd)==2 {data=startAction(cmd[1])}
 		case "/menu", "هم‌آیه", "هم‌آیه‌", "هم‌تلاوت", "همتلاوت":
 			data = "menu"
 		case "/report":
@@ -335,7 +336,7 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) error {
 	}
 	if chat.Type!="private" {
 		if u.Callback!=nil {
-			_ = b.call(ctx,"answerCallbackQuery",map[string]any{"callback_query_id":u.Callback.ID,"text":"برای انتخاب و رزرو، بازوی هم‌تلاوت را در گفتگوی خصوصی باز کنید.","show_alert":true},nil)
+			_ = b.call(ctx,"answerCallbackQuery",map[string]any{"callback_query_id":u.Callback.ID,"text":Copy("limitless"),"show_alert":true},nil)
 		}
 		return nil
 	}

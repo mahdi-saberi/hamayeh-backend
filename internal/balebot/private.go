@@ -51,7 +51,7 @@ func (b *Bot) resolveGroup(ctx context.Context, chat,user,data string)(botGroup,
 				}
 			}
 		}
-		return botGroup{},"",true,b.send(ctx,chat,"دسترسی به این گروه تأیید نشد. اگر عضو هستید، از مدیر بخواهید دسترسی بازو را بررسی کند.",[][]Button{{{"انتخاب گروه","groups"}}})
+		return botGroup{},"",true,b.send(ctx,chat,Copy("access"),[][]Button{{{"انتخاب گروه","groups"}}})
 	}
 	switch data {
 	case "welcome","menu","status","mine","groups":
@@ -63,12 +63,12 @@ func (b *Bot) resolveGroup(ctx context.Context, chat,user,data string)(botGroup,
 	if len(allowed)==1 && data!="groups" {return allowed[0],data,false,nil}
 	if len(allowed)==0 {
 		theme:=themeFor(time.Now())
-		text:="🌿 به هم‌تلاوت خوش آمدید!\n\nعضویت شما در هیچ گروه فعال تأیید نشده است. اگر عضو گروه هستید، از مدیر بخواهید بازو را مدیر گروه کند و دسترسی بررسی اعضا را فعال کند."
+		text:=Copy("welcome")+"\n\n"+Copy("missing")
 		return botGroup{},"",true,b.sendWithArt(ctx,chat,theme.message+"\n\n"+text,[][]Button{{{"بررسی دوباره","groups"}}},theme.art)
 	}
 	action:=data
 	if action=="groups" {action="menu"}
 	var buttons [][]Button
 	for _,g:=range allowed {buttons=append(buttons,[]Button{{g.Title,fmt.Sprintf("g:%s:%s",g.ID,action)}})}
-	return botGroup{},"",true,b.send(ctx,chat,"گروه ختم موردنظر را انتخاب کنید.",buttons)
+	return botGroup{},"",true,b.send(ctx,chat,Copy("choose"),buttons)
 }

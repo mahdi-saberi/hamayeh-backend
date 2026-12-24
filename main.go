@@ -86,6 +86,9 @@ type group struct {
 	DashboardPinned bool
 }
 type pageData struct {
+    TextFields []balebot.Field
+    Saved bool
+    PublicLink string
 	Groups  []group
 	Group   group
 	Report  response
@@ -95,6 +98,7 @@ type pageData struct {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS bot_copy(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS groups(id TEXT PRIMARY KEY,title TEXT NOT NULL, max_active INTEGER NOT NULL DEFAULT 5,daily INTEGER NOT NULL DEFAULT 1,last_daily TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS cycles(group_id TEXT NOT NULL REFERENCES groups(id),number INTEGER NOT NULL,started TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,completed TEXT,PRIMARY KEY(group_id,number));
 CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY AUTOINCREMENT,group_id TEXT NOT NULL,cycle INTEGER NOT NULL,user_id TEXT NOT NULL,name TEXT NOT NULL,kind TEXT NOT NULL,number INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('reserved','read','cancelled')),created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,read_at TEXT,FOREIGN KEY(group_id,cycle) REFERENCES cycles(group_id,number),CHECK(start>=0 AND end<=6236 AND start<end));
@@ -403,7 +407,7 @@ func (s *server) action(q request) (response, error) {
 			return r, e
 		}
 		if active >= limit {
-			r.Message = "سقف رزرو فعال شما تکمیل شده است."
+			r.Message = balebot.Copy("full")
 			break
 		}
 		var found *option
@@ -414,7 +418,7 @@ func (s *server) action(q request) (response, error) {
 			}
 		}
 		if found == nil {
-			r.Message = "این محدوده دیگر آزاد نیست؛ دوباره انتخاب کنید."
+			r.Message = balebot.Copy("busy")
 			break
 		}
 		inserted,err:=tx.Exec("INSERT INTO claims(group_id,cycle,user_id,name,kind,number,start,end,status) VALUES(?,?,?,?,?,?,?,?,'reserved')",q.Group,c,q.User,q.Name,q.Kind,found.Number,found.Start,found.End)
@@ -449,7 +453,7 @@ func (s *server) action(q request) (response, error) {
         r.Extended=true
         if _,err=tx.Exec("UPDATE claim_deadlines SET expires_at=?,extended=1,reminded=0 WHERE claim_id=?",r.ExpiresAt,q.ID);err!=nil{return r,err}
         if _,err=tx.Exec("DELETE FROM outbox WHERE id IN (SELECT id FROM outbox_private WHERE claim_id=?)",q.ID);err!=nil{return r,err}
-        r.Message="✅ مهلت رزرو یک بار تمدید شد."
+        r.Message=balebot.Copy("extend")
 	case "mine":
 		r.Entries, e = getEntries(tx, q.Group, c, q.User)
 		r.Message = "قرائت‌های من"
@@ -464,7 +468,7 @@ func (s *server) action(q request) (response, error) {
             break
         }
         if err=releaseRead(tx,q.Group,v);err!=nil{return r,err}
-        r.Message="↩️ تأیید تلاوت لغو شد و محدوده دوباره برای رزرو آزاد است."
+        r.Message=balebot.Copy("undo")
         r.Announcement=correctionNotice(v)
     case "read", "cancel":
 		status := "read"
@@ -489,10 +493,10 @@ func (s *server) action(q request) (response, error) {
 		if err := tx.QueryRow("SELECT kind,number,start,end FROM claims WHERE id=? AND group_id=? AND cycle=? AND user_id=?",q.ID,q.Group,c,q.User).Scan(&kind,&number,&start,&end);err!=nil { return r,err }
 		if status == "cancelled" {
 			r.Announcement = fmt.Sprintf("↩️ %s، رزرو %s را آزاد کرد.", q.Name, announcementLabel(kind,number,start,end))
-			r.Message = "رزرو آزاد شد."
+			r.Message = balebot.Copy("cancel")
 			break
 		}
-		r.Message = "✅ قرائت ثبت شد. قبول باشد."
+		r.Message = balebot.Copy("read")
 		r.Announcement = fmt.Sprintf("✅ %s، %s را تلاوت کرد. قبول باشد.",q.Name,announcementLabel(kind,number,start,end))
 		summary, err := report(tx, q.Group, c)
 		if err != nil {
@@ -506,7 +510,7 @@ func (s *server) action(q request) (response, error) {
 			if _, e = tx.Exec("INSERT INTO cycles(group_id,number) VALUES(?,?)", q.Group, c+1); e != nil {
 				return r, e
 			}
-			completionNotice = fmt.Sprintf("🌿 ختم شماره %d کامل شد!\nخداوند تلاوت همه همراهان را قبول کند.\nختم شماره %d آغاز شد.",c,c+1)
+			completionNotice = fmt.Sprintf("🌿 ختم شماره %d کامل شد!\n%s\nختم شماره %d آغاز شد.",c,balebot.Copy("complete"),c+1)
 			r.Message += "\nختم کامل شد؛ دور بعدی آغاز شد."
 		} else {r.UndoID=q.ID}
 	default:
@@ -675,7 +679,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
 		if r.ParseForm() != nil {
 			http.Error(w, "Bad form", 400)
 			return
@@ -684,6 +688,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
+		if r.Form.Get("action")=="copy" {s.saveCopy(w,r);return}
 		id := r.Form.Get("group")
 		if _, e := strconv.ParseInt(id, 10, 64); e != nil {
 			http.Error(w, "Invalid chat ID", 400)
@@ -771,7 +776,8 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Database error", 500)
 		return
 	}
-	d := pageData{Groups: groups, CSRF: csrf, Deleted: r.URL.Query().Get("deleted")=="1"}
+	d := pageData{TextFields:append([]balebot.Field(nil),balebot.Fields...),Saved:r.URL.Query().Get("saved")=="1",Groups: groups, CSRF: csrf, Deleted: r.URL.Query().Get("deleted")=="1"}
+	for i,f:=range d.TextFields {d.TextFields[i].Default=balebot.Copy(f.Key)}
 	id := r.URL.Query().Get("group")
 	if id == "" && len(groups) > 0 {
 		id = groups[0].ID
@@ -779,6 +785,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
 	for _, g := range groups {
 		if g.ID == id {
 			d.Group = g
+            d.PublicLink=balebot.PublicURL(s.botKey,g.ID)
 			break
 		}
 	}
@@ -847,6 +854,7 @@ func main() {
 	defer db.Close()
 	ui := template.Must(template.New("admin").Funcs(template.FuncMap{"pct": func(n int) string { return fmt.Sprintf("%.1f", float64(n)*100/total) }, "label": label, "free": func(a, b int) int { return total - a - b }}).Parse(adminHTML))
 	s := &server{db, key, pwd, ui}
+    if err:=s.loadCopy();err!=nil{log.Fatal(err)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if db.PingContext(r.Context()) != nil {
@@ -867,6 +875,7 @@ func main() {
   w.Header().Set("Cache-Control","public, max-age=86400")
   _,_=w.Write(adminHeaderJPEG)
  })
+ mux.HandleFunc("GET /k/{key}", s.publicKhatm)
  mux.HandleFunc("GET /{$}", s.admin)
 	mux.HandleFunc("POST /{$}", s.admin)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)

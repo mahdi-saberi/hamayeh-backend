@@ -1,0 +1,15 @@
+<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>هم‌تلاوت | {{.Title}}</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:740px;background:#f4f4ec;color:#153e39;font:15px/1.9 Tahoma,sans-serif;padding:14px}header,section{border-radius:24px;padding:20px;margin-bottom:14px;background:white}header{color:white;background:linear-gradient(90deg,#06393499,#063934ed),url(/admin-header.jpg) center/cover}h1,h2,p{margin:6px 0}h1{font-size:25px}h2{font-size:18px}a{text-decoration:none;color:inherit}nav,.stats{display:flex;gap:6px;text-align:center;margin:14px 0}nav a,.stats div,.btn{flex:1;background:#eff5f3;padding:9px 3px;border-radius:12px}nav a[aria-current=true],.btn{background:#006455;color:white}.btn{display:block;text-align:center;font-weight:bold}.stats b{display:block;font-size:19px}progress{width:100%;height:18px;accent-color:#07826c}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(45px,1fr));gap:7px;margin:12px 0}.grid>*{text-align:center;line-height:46px;border-radius:12px;font-weight:bold}.free{box-shadow:inset 0 0 0 1px #78aa9e}.read{background:#126b59;color:white}.held{background:#ffe5a2;color:#684300}.mixed{background:#e2e5eb;color:#485162}.grid a:hover,.grid a:focus{outline:2px solid #00836c}small{display:block}.note{border-right:4px solid #c3913c;padding:8px 12px;background:#fff9eb}summary{cursor:pointer}footer{text-align:center}
+</style>
+<header>هم‌تلاوت　 /　 دور {{fa .Cycle}}<h1>{{.Title}}</h1>{{.Intent}}</header>
+<section><b>{{fa .Percent}}٪ تلاوت شده</b> · {{fa .Count}} همراه<progress max="100" value="{{.Percent}}"></progress>
+<div class="stats"><div><b>{{fa .Read}}</b>آیه خوانده</div><div><b>{{fa .Reserved}}</b>آیه رزرو</div><div><b>{{fa .Free}}</b>آیه آزاد</div></div>
+<p>{{fa .Pages}} صفحه کامل از ۶۰۴ صفحه</p><p class="note">{{.Join}}</p>
+<nav><a class="btn" href="{{.Start}}">عضویت و شروع</a><a href="{{.Mine}}">سهم‌های من</a></nav></section>
+<section><h2>سهمتان را انتخاب کنید</h2>شمارهٔ آزاد را بزنید و رزرو را در بله تأیید کنید.
+<nav><a aria-current="{{eq .Kind "juz"}}" href="?kind=juz">جزء</a><a aria-current="{{eq .Kind "hizb"}}" href="?kind=hizb">حزب</a><a aria-current="{{eq .Kind "page"}}" href="?kind=page">صفحه</a></nav>
+<small>⚪ آزاد　🟡 رزرو　🟢 خوانده‌شده　◽ ترکیبی</small>
+<small>برای انتخاب بخش آزادِ یک جزء یا حزب ترکیبی، به صفحه‌ها بروید.</small>
+<div class="grid">{{range .Cells}}{{if .Link}}<a href="{{.Link}}" class="{{.State}}" aria-label="{{fa .Hint}}">{{fa .Number}}</a>{{else}}<span class="{{.State}}" title="{{.Hint}}" aria-label="{{fa .Number}} {{.Hint}}">{{fa .Number}}</span>{{end}}{{end}}</div><a class="btn" href="?kind={{.Kind}}">به‌روزرسانی وضعیت</a></section>
+<section><details><summary>{{fa .Completed}} ختم کامل · تاریخچه</summary>{{range .History}}<p>{{fa .}}</p>{{else}}هنوز دوری به پایان نرسیده است.{{end}}</details></section><footer>هم‌تلاوت</footer></html>

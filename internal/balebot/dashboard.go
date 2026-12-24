@@ -24,7 +24,7 @@ func dashboardText(d dashboardState,now time.Time) string {
  read:=min(total,max(0,d.Read));reserved:=min(total-read,max(0,d.Reserved))
  text:=heading+"\n"+fa(fmt.Sprintf("ختم شماره %d • %.1f درصد پیشرفت\n\n✅ خوانده‌شده: %d آیه\n🔖 رزروشده: %d آیه\nآزاد: %d آیه | ختم کامل: %d",d.Cycle,float64(read)*100/total,read,reserved,total-read-reserved,d.Completed))
  if d.Daily {text+="\n\n"+themeFor(now).message}
- return text+"\n\nبرای تلاوت، وارد بازو شوید:\nhttps://ble.ir/"+env("BALE_BOT_USERNAME","hamtalavat_bot")
+ return heading+"\n\n"+Copy("join")+"\n"+StartURL(d.Group,"welcome")+"\n\n"+strings.TrimPrefix(text,heading+"\n")
 }
 // Three local-time slots: 06:00, 14:00, 22:00. Until dawn, retain the previous evening's art.
 // Occasion text may update at midnight independently.
@@ -49,7 +49,9 @@ func (b *Bot) syncDashboard(ctx context.Context,d dashboardState) error {
 }
 func (b *Bot) syncDashboardAt(ctx context.Context,d dashboardState,now time.Time) error {
  text,art:=dashboardText(d,now),dashboardArt(d,now)
- digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text)))
+ link:=PublicURL(b.key,d.Group)
+ buttons:=[][]Button{{{"👋 عضویت و شروع بازو",StartURL(d.Group,"welcome")}},{{"📖 مشاهده ختم و انتخاب سهم",link}}}
+ digest:=fmt.Sprintf("%x",sha256.Sum256([]byte(text+link)))
  save:=func()error{return b.backend(ctx,"POST","/api/dashboard",d,nil)}
  // Finish a previously started replacement before sending any new photo.
  finish:=func()error{
@@ -69,14 +71,14 @@ func (b *Bot) syncDashboardAt(ctx context.Context,d dashboardState,now time.Time
  if d.MessageID==""||d.ArtKey!=art {
   // Bale's media-edit support is not reliable for text-to-photo migration.
   // Create quietly, persist the two IDs, pin new, then delete only our old message.
-  id,err:=b.sendEmbeddedPhoto(ctx,d.Group,text,art,nil,true);if err!=nil{return err}
+  id,err:=b.sendEmbeddedPhoto(ctx,d.Group,text,art,buttons,true);if err!=nil{return err}
   if id==""{return fmt.Errorf("dashboard photo ID missing")}
   d.OldMessageID=d.MessageID;d.MessageID=id;d.ArtKey=art;d.Digest=digest;d.Pinned=false
   if err:=save();err!=nil{return err}
   return finish()
  }
  if d.Digest!=digest {
-  if err:=b.call(ctx,"editMessageCaption",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"caption":text},nil);err!=nil{return err}
+  if err:=b.call(ctx,"editMessageCaption",map[string]any{"chat_id":d.Group,"message_id":messageNumber(d.MessageID),"caption":text,"reply_markup":map[string]any{"inline_keyboard":buttons}},nil);err!=nil{return err}
   d.Digest=digest;return save()
  }
  return nil

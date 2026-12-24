@@ -18,7 +18,7 @@ func (b *Bot) showReading(ctx context.Context,chat,group string,r Response,index
  p:=r.ReaderPages[index]
  if p.Page<1||p.Page>604{return b.send(ctx,chat,"شماره صفحه معتبر نیست.",scopeButtons(group,menu()))}
  caption:=fa(fmt.Sprintf("📖 %s\nصفحه %d از %d صفحه رزرو",p.Label,index+1,len(r.ReaderPages)))
- if justReserved{caption="✅ سهم قرائت شما رزرو شد.\n\n"+caption}
+ if justReserved{caption=Copy("reserved")+ "\n\n"+caption}
  if p.Partial{caption+="\nفقط آیات مشخص‌شده در عنوان را تلاوت کنید؛ تصویر کل صفحه است."}
  if r.ExpiresAt>0{caption+="\n\n"+deadlineText(r.ExpiresAt)+"\n"+deadlinePolicy(r.Extended)}
  caption+="\nمنبع: myQuran CDN"
@@ -55,6 +55,6 @@ func deadlineText(unix int64)string{
 }
 
 func deadlinePolicy(extended bool)string{
- if extended{return "مهلت این رزرو قبلاً تمدید شده است. اگر تا پایان مهلت تلاوت را ثبت نکنید، محدوده خودکار آزاد می‌شود."}
- return "اگر تا پایان مهلت موفق به ثبت تلاوت نشوید و مهلت را تمدید نکنید، محدوده به‌صورت خودکار آزاد می‌شود. امکان یک بار تمدید دارید."
+ if extended{return Copy("extended")}
+ return Copy("deadline")
 }
