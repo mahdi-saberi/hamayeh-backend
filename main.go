@@ -110,10 +110,16 @@ CREATE TABLE IF NOT EXISTS outbox_private(id INTEGER PRIMARY KEY REFERENCES outb
 CREATE TABLE IF NOT EXISTS group_bot_state(
  group_id TEXT PRIMARY KEY REFERENCES groups(id), message_id TEXT NOT NULL DEFAULT '',
  digest TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
- notify_reserve INTEGER NOT NULL DEFAULT 1, notify_read INTEGER NOT NULL DEFAULT 1, notify_cancel INTEGER NOT NULL DEFAULT 0
+ notify_reserve INTEGER NOT NULL DEFAULT 0, notify_read INTEGER NOT NULL DEFAULT 0, notify_cancel INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS group_dashboard_media(group_id TEXT PRIMARY KEY REFERENCES groups(id),art_key TEXT NOT NULL DEFAULT '',old_message_id TEXT NOT NULL DEFAULT '');
 CREATE TRIGGER IF NOT EXISTS no_overlap BEFORE INSERT ON claims WHEN NEW.status IN ('reserved','read') AND EXISTS(SELECT 1 FROM claims WHERE group_id=NEW.group_id AND cycle=NEW.cycle AND status IN ('reserved','read') AND start<NEW.end AND end>NEW.start) BEGIN SELECT RAISE(ABORT,'overlap'); END;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS bot_migrations(name TEXT PRIMARY KEY);
+UPDATE group_bot_state SET notify_reserve=0, notify_read=0
+ WHERE NOT EXISTS (SELECT 1 FROM bot_migrations WHERE name='quiet_v1');
+INSERT OR IGNORE INTO bot_migrations(name) VALUES('quiet_v1');
+COMMIT;
 `
 
 func init() {
@@ -511,7 +517,7 @@ func (s *server) action(q request) (response, error) {
 	}
 	if r.Announcement!="" {
 		var reserve,read,cancel bool
-		if e=tx.QueryRow("SELECT COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",q.Group).Scan(&reserve,&read,&cancel);e!=nil{return r,e}
+		if e=tx.QueryRow("SELECT COALESCE(s.notify_reserve,0),COALESCE(s.notify_read,0),COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",q.Group).Scan(&reserve,&read,&cancel);e!=nil{return r,e}
 		if (q.Action=="reserve"&&reserve)||(q.Action=="read"&&read)||(q.Action=="cancel"&&cancel)||(q.Action=="undo"&&(read||cancel)) {
 			if _,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",q.Group,r.Announcement);e!=nil{return r,e}
 		}
@@ -603,7 +609,7 @@ func (s *server) ack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 func (s *server) groups() ([]group, error) {
-	rows, e := s.db.Query("SELECT g.id,g.title,g.max_active,g.daily,COALESCE(s.notify_reserve,1),COALESCE(s.notify_read,1),COALESCE(s.notify_cancel,0),COALESCE(s.message_id,''),COALESCE(s.pinned,0),COALESCE(d.juz_hours,168),COALESCE(d.hizb_hours,72),COALESCE(d.page_hours,24) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id LEFT JOIN group_deadlines d ON d.group_id=g.id ORDER BY g.title")
+	rows, e := s.db.Query("SELECT g.id,g.title,g.max_active,g.daily,COALESCE(s.notify_reserve,0),COALESCE(s.notify_read,0),COALESCE(s.notify_cancel,0),COALESCE(s.message_id,''),COALESCE(s.pinned,0),COALESCE(d.juz_hours,168),COALESCE(d.hizb_hours,72),COALESCE(d.page_hours,24) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id LEFT JOIN group_deadlines d ON d.group_id=g.id ORDER BY g.title")
 	if e != nil {
 		return nil, e
 	}
@@ -734,7 +740,7 @@ func (s *server) admin(w http.ResponseWriter, r *http.Request) {
             e=releaseRead(tx,id,v)
             if e==nil{
                 var notify bool
-                e=tx.QueryRow("SELECT COALESCE(s.notify_read,1) OR COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",id).Scan(&notify)
+                e=tx.QueryRow("SELECT COALESCE(s.notify_read,0) OR COALESCE(s.notify_cancel,0) FROM groups g LEFT JOIN group_bot_state s ON s.group_id=g.id WHERE g.id=?",id).Scan(&notify)
                 if e==nil&&notify{_,e=tx.Exec("INSERT INTO outbox(group_id,message) VALUES(?,?)",id,correctionNotice(v))}
             }
 		case "cancel":

@@ -102,7 +102,7 @@ func TestCompleteAndReplay(t *testing.T) {
 	}
 	var n int
 	s.db.QueryRow("SELECT count(*) FROM outbox").Scan(&n)
-	if n != 61 {
+	if n != 1 {
 		t.Fatalf("outbox=%d", n)
 	}
 }
@@ -276,6 +276,7 @@ func TestDeleteGroupAdmin(t *testing.T) {
 
 func TestUndoReadingOwnerAndAvailability(t *testing.T) {
  s:=fixture(t)
+ if _,err:=s.db.Exec("INSERT INTO group_bot_state(group_id,notify_read) VALUES('-1',1)");err!=nil{t.Fatal(err)}
  r:=act(t,s,request{Action:"reserve",Kind:"page",Number:1,Cycle:1,ID:0})
  id:=r.ReaderID
  r=act(t,s,request{Action:"read",ID:id,Event:"read"})
@@ -329,4 +330,23 @@ func TestAdminUndoReading(t *testing.T) {
  if post("-1","no")!=400||post("-2","yes")!=409||post("-1","yes")!=303{t.Fatal("admin correction failed")}
  r:=act(t,s,request{Action:"status"})
  if r.Read!=0{t.Fatal("admin did not release")}
+}
+
+func TestQuietMigrationOnce(t *testing.T) {
+	s := fixture(t)
+	if _, err := s.db.Exec("DELETE FROM bot_migrations WHERE name='quiet_v1'; INSERT INTO group_bot_state(group_id,notify_reserve,notify_read,pinned) VALUES('-1',1,1,1)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatal(err)
+		}
+		var reserve, read, pinned int
+		if err := s.db.QueryRow("SELECT notify_reserve,notify_read,pinned FROM group_bot_state WHERE group_id='-1'").Scan(&reserve, &read, &pinned); err != nil || reserve != 0 || read != i || pinned != 1 {
+			t.Fatalf("pass %d: %d %d %d %v", i, reserve, read, pinned, err)
+		}
+		if _, err := s.db.Exec("UPDATE group_bot_state SET notify_read=1"); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

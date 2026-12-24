@@ -65,7 +65,7 @@ func (s *server) saveDashboard(w http.ResponseWriter,r *http.Request) {
 		if err!=nil{http.Error(w,"Database error",500);return}
 		http.Error(w,"Group removed",410);return
 	}else if err!=nil{http.Error(w,"Database error",500);return}
-	_,err=tx.Exec("INSERT INTO group_bot_state(group_id,message_id,digest,pinned) VALUES(?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET message_id=excluded.message_id,digest=excluded.digest,pinned=excluded.pinned",d.Group,d.MessageID,d.Digest,d.Pinned)
+	_,err=tx.Exec("INSERT INTO group_bot_state(group_id,message_id,digest,pinned,notify_reserve,notify_read) VALUES(?,?,?,?,0,0) ON CONFLICT(group_id) DO UPDATE SET message_id=excluded.message_id,digest=excluded.digest,pinned=excluded.pinned",d.Group,d.MessageID,d.Digest,d.Pinned)
 	if err==nil {_,err=tx.Exec("INSERT INTO group_dashboard_media(group_id,art_key,old_message_id) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET art_key=excluded.art_key,old_message_id=excluded.old_message_id",d.Group,d.ArtKey,d.OldMessageID)}
 	if err==nil {err=tx.Commit()}
 	if err!=nil{http.Error(w,"Database error",500);return}
