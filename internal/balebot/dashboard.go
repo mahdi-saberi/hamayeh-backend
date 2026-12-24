@@ -22,11 +22,10 @@ func dashboardText(d dashboardState,now time.Time) string {
  heading:="📖 هم‌تلاوت"
  if title!="" && title!="هم‌تلاوت" && title!="هم تلاوت" && title!="همتلاوت"{heading+=" | "+title}
  read:=min(total,max(0,d.Read));reserved:=min(total-read,max(0,d.Reserved))
- done:=read*10/total
- bar:=strings.Repeat("🟩",done)+strings.Repeat("⬜",10-done)
  text:=heading+"\n"+Copy("intent")+"\n\n"+Copy("join")+"\n\n"+
- fa(fmt.Sprintf("ختم شماره %d  •  %.1f٪\n",d.Cycle,float64(read)*100/total))+bar+"\n"+
- fa(fmt.Sprintf("✅ تلاوت‌شده: %d  |  🔖 رزرو: %d\n▫️ آزاد: %d آیه  |  ختم کامل: %d",read,reserved,total-read-reserved,d.Completed))
+ fa(fmt.Sprintf("📖 ختم شماره %d\n%.1f٪ تلاوت شده\n\n✅ %d آیه تلاوت‌شده\n🔖 %d آیه رزروشده\n⏳ %d آیه باقی‌مانده",d.Cycle,float64(read)*100/total,read,reserved,total-read))
+ if reserved>0{text+="\n"+fa(fmt.Sprintf("▫️ %d آیه آزاد",total-read-reserved))}
+ if d.Completed>0{text+="\n"+fa(fmt.Sprintf("ختم‌های کامل: %d",d.Completed))}
  if d.Daily{text+="\n\n"+themeFor(now).message}
  if utf8.RuneCountInString(text)>900{text=string([]rune(text)[:897])+"…"}
  return text

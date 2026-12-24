@@ -1,5 +1,6 @@
 package main
 import (
+ "bytes"
  "net/http/httptest"
  "net/url"
  "strings"
@@ -33,4 +34,12 @@ func TestEditableGreeting(t *testing.T){
  if w.Code!=303{t.Fatal(w.Code)}
  balebot.SetCopy(map[string]string{})
  if err:=s.loadCopy();err!=nil||balebot.Copy("welcome")!="سلام همراه"{t.Fatal("welcome was not persisted",err)}
+}
+
+func TestGroupProgressRing(t *testing.T){
+ for _,pct:=range []string{"0.0","8.8","100.0"}{
+  var buf bytes.Buffer
+  if e:=khatmView.Execute(&buf,khatmData{Percent:pct});e!=nil{t.Fatal(e)}
+  if !strings.Contains(buf.String(),`stroke-dasharray="`+pct+` 100"`)||strings.Contains(buf.String(),"<progress"){t.Fatal("incorrect progress ring",pct)}
+ }
 }

@@ -228,3 +228,11 @@ func TestDevotionalAssets(t *testing.T){
   if _,err:=artFS.ReadFile("art/devotional_"+name+".jpg");err!=nil{t.Fatal(err)}
  }
 }
+
+func TestDashboardTextProgress(t *testing.T) {
+ text:=dashboardText(dashboardState{Cycle:1,Read:549},time.Now())
+ for _,part:=range []string{"۸.۸٪ تلاوت شده","۵۴۹ آیه تلاوت‌شده","۰ آیه رزروشده","۵۶۸۷ آیه باقی‌مانده"} {
+  if !strings.Contains(text,part){t.Fatalf("missing %q in %q",part,text)}
+ }
+ if strings.ContainsAny(text,"🟩⬜"){t.Fatal("obsolete progress blocks still present")}
+}
